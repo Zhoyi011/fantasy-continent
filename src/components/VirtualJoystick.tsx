@@ -4,12 +4,23 @@ import { computeJoystickVector } from '../game/rules';
 interface VirtualJoystickProps {
   onVectorChange: (x: number, y: number) => void;
   compact?: boolean;
+  ultraCompact?: boolean;
+  baseSize?: number;
+  knobSize?: number;
+  maxRadius?: number;
 }
 
-export function VirtualJoystick({ onVectorChange, compact = false }: VirtualJoystickProps) {
-  const baseSize = compact ? 104 : 126;
-  const knobSize = compact ? 42 : 50;
-  const maxRadius = compact ? 36 : 44;
+export function VirtualJoystick({
+  onVectorChange,
+  compact = false,
+  ultraCompact = false,
+  baseSize: baseSizeProp,
+  knobSize: knobSizeProp,
+  maxRadius: maxRadiusProp,
+}: VirtualJoystickProps) {
+  const baseSize = baseSizeProp ?? (ultraCompact ? 88 : compact ? 102 : 126);
+  const knobSize = knobSizeProp ?? (ultraCompact ? 36 : compact ? 42 : 50);
+  const maxRadius = maxRadiusProp ?? (ultraCompact ? 30 : compact ? 35 : 44);
 
   const baseRef = useRef<HTMLDivElement | null>(null);
   const knobRef = useRef<HTMLDivElement | null>(null);
@@ -122,7 +133,7 @@ export function VirtualJoystick({ onVectorChange, compact = false }: VirtualJoys
       {/* Subtle Inner Ring + Cardinal Arrows */}
       <div
         className={`pointer-events-none absolute rounded-full border border-white/12 ${
-          compact ? 'inset-2.5' : 'inset-3'
+          baseSize <= 104 ? 'inset-2.5' : 'inset-3'
         }`}
       />
       <span className="pointer-events-none absolute top-1.5 text-[8px] font-bold text-slate-300/60">

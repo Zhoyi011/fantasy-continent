@@ -860,15 +860,41 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: hmrDisabled ? false : { server, path: '/vite-hmr' },
+        allowedHosts: true,
+        ws: { server, path: '/vite-hmr' },
+        hmr: hmrDisabled ? false : { overlay: true },
       },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    const applyNoCacheHeaders = (res: express.Response) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    };
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base === 'index.html' ||
+            base === 'version.json' ||
+            base === 'manifest.webmanifest' ||
+            /^workbox-.*\.js$/i.test(base)
+          ) {
+            applyNoCacheHeaders(res);
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      applyNoCacheHeaders(res);
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

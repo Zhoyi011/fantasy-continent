@@ -1,6 +1,8 @@
 import { memo, useRef, type RefObject } from 'react';
-import { Backpack, Building2, Maximize2, Pause, Save, Users, Volume2, VolumeX } from 'lucide-react';
-import { CLASS_DEFS, findQuestDefById, WORLD_META } from '../game/rules';
+import { Backpack, Building2, Gift, Maximize2, Pause, Save, Users, Volume2, VolumeX } from 'lucide-react';
+import { computeMobileControlLayout } from '../game/hudLayout';
+import { formatHpCompact } from '../engine/mobArt';
+import { CLASS_DEFS, DEFAULT_KEYBINDINGS, findQuestDefById, WORLD_META } from '../game/rules';
 import type { DayPhase, HudSnapshot, InteractTargetKind } from '../game/types';
 import { MobileControls } from './MobileControls';
 import { VirtualJoystick } from './VirtualJoystick';
@@ -12,6 +14,8 @@ interface HUDProps {
   isCompactViewport: boolean;
   isPortrait: boolean;
   viewportW: number;
+  viewportH: number;
+  tradeOpen?: boolean;
   onlineConnected?: boolean;
   partyCount?: number;
   inParty?: boolean;
@@ -29,6 +33,7 @@ interface HUDProps {
   onEnterDungeonFloor?: (floor: number) => void;
   onExitDungeon: () => void;
   onOpenSocial: () => void;
+  onOpenCheckIn: () => void;
   onInteract: () => void;
   onToggleMute: () => void;
   onManualSave: () => void;
@@ -99,9 +104,10 @@ function getInteractLabel(
   showTouchControls: boolean,
   atLevelCap: boolean,
   dungeonFloor: number | null,
-  dungeonCleared: boolean
+  dungeonCleared: boolean,
+  interactKey = 'F'
 ): string {
-  const keyHint = showTouchControls ? '' : '[F] ';
+  const keyHint = showTouchControls ? '' : `[${interactKey}] `;
   switch (kind) {
     case 'awakening':
       return `✨ ${keyHint}觉醒职业`;
@@ -140,6 +146,8 @@ export function HUD({
   isCompactViewport,
   isPortrait,
   viewportW,
+  viewportH,
+  tradeOpen = false,
   onlineConnected = false,
   partyCount = 0,
   inParty = false,
@@ -154,6 +162,7 @@ export function HUD({
   onEnterDungeonFloor,
   onExitDungeon,
   onOpenSocial,
+  onOpenCheckIn,
   onInteract,
   onToggleMute,
   onManualSave,
@@ -161,6 +170,7 @@ export function HUD({
 }: HUDProps) {
   const lastInteractTouchTsRef = useRef(0);
   const cls = CLASS_DEFS[hud.classId];
+  const kb = hud.keybindings ?? DEFAULT_KEYBINDINGS;
   const worldMeta = WORLD_META[hud.worldId];
   const hpPct = Math.max(0, Math.min(100, (hud.hp / hud.maxHp) * 100));
   const mpPct = Math.max(0, Math.min(100, (hud.mp / hud.maxMp) * 100));
@@ -183,28 +193,54 @@ export function HUD({
     hud.upgraderOpen ||
     hud.worldMapOpen ||
     hud.dungeonOpen ||
-    hud.socialOpen;
+    hud.socialOpen ||
+    hud.checkInOpen ||
+    tradeOpen;
 
   const compactHud = showTouchControls || isCompactViewport;
-  const compactLandscapeHud = !isPortrait && (showTouchControls || viewportW < 960);
-  const compactPortraitTouch = isPortrait && viewportW < 440;
+  const compactLandscapeHud = !isPortrait && (showTouchControls || viewportW < 820);
+  const tightLandscape = !isPortrait && (viewportW < 720 || viewportH < 380);
+  const ultraCompactTouch = isPortrait && viewportW < 360;
+  const touchLayout = computeMobileControlLayout({
+    isPortrait,
+    viewportW,
+    viewportH,
+  });
+
+  const worldBadgeIcon =
+    hud.worldId === 'world2'
+      ? '🌋'
+      : hud.worldId === 'grand_city'
+      ? '🏰'
+      : hud.worldId === 'dungeon'
+      ? '🗼'
+      : '🌲';
+  const landscapeButtonSizeClass = tightLandscape ? 'w-9 h-9' : 'w-[38px] h-[38px]';
+  const landscapeSpanTwoBtnClass = tightLandscape ? 'col-span-2 h-9' : 'col-span-2 h-[38px]';
+  const landscapeMinimapSizeClass = tightLandscape
+    ? 'block w-[72px] h-[72px]'
+    : 'block w-[76px] h-[76px]';
 
   return (
     <div className="fixed inset-0 pointer-events-none z-10">
       {/* Top-Left: Vitality Bars & Active Bounty Quest Tracker */}
       <div
         data-testid="hud-top-left"
-        className={`absolute safe-hud-tl flex flex-col gap-1.5 ${
+        className={`absolute safe-hud-tl flex flex-col ${
           isPortrait
-            ? 'w-[min(256px,calc(100vw-130px))]'
+            ? 'w-[min(244px,calc(100vw-124px))] gap-1.5'
+            : compactLandscapeHud
+            ? viewportW < 700
+              ? 'w-[206px] gap-1'
+              : 'w-[238px] gap-1'
             : compactHud
-            ? 'w-[215px] sm:w-[245px]'
+            ? 'w-[245px] gap-1.5'
             : 'w-[292px] gap-2'
         }`}
       >
         <div
           className={`relative rounded-lg bg-slate-950/80 border border-white/15 overflow-hidden shadow-md ${
-            compactHud ? 'h-[18px]' : 'h-[22px]'
+            compactLandscapeHud ? 'h-[16px]' : compactHud ? 'h-[18px]' : 'h-[22px]'
           }`}
         >
           <div
@@ -219,14 +255,18 @@ export function HUD({
 
         <div
           className={`relative rounded-lg bg-slate-950/80 border border-white/15 overflow-hidden shadow-md ${
-            compactHud ? 'h-[16px]' : 'h-[20px]'
+            compactLandscapeHud ? 'h-[14px]' : compactHud ? 'h-[16px]' : 'h-[20px]'
           }`}
         >
           <div
             className="h-full w-full origin-left bg-gradient-to-r from-blue-700 to-sky-400"
             style={{ transform: `scaleX(${mpPct / 100})` }}
           />
-          <span className="absolute inset-0 flex items-center justify-center text-[10px] sm:text-[11px] font-bold text-white tabular-nums [text-shadow:0_1px_2px_rgba(0,0,0,0.9)]">
+          <span
+            className={`absolute inset-0 flex items-center justify-center font-bold text-white tabular-nums [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] ${
+              compactLandscapeHud ? 'text-[9.5px]' : 'text-[10px] sm:text-[11px]'
+            }`}
+          >
             MP {Math.floor(hud.mp)} / {hud.maxMp}
           </span>
         </div>
@@ -234,7 +274,7 @@ export function HUD({
         <div
           className={`relative rounded-lg bg-slate-950/80 border overflow-hidden shadow-md ${
             hud.atLevelCap ? 'border-pink-400/75' : 'border-white/15'
-          } ${compactHud ? 'h-[14px]' : 'h-[16px]'}`}
+          } ${compactLandscapeHud ? 'h-[13px]' : compactHud ? 'h-[14px]' : 'h-[16px]'}`}
         >
           <div
             className={`h-full w-full origin-left ${
@@ -244,7 +284,11 @@ export function HUD({
             }`}
             style={{ transform: `scaleX(${xpPct / 100})` }}
           />
-          <span className="absolute inset-0 flex items-center justify-center text-[9px] sm:text-[10px] font-bold text-white tabular-nums [text-shadow:0_1px_2px_rgba(0,0,0,0.9)]">
+          <span
+            className={`absolute inset-0 flex items-center justify-center font-bold text-white tabular-nums [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] ${
+              compactLandscapeHud ? 'text-[9px]' : 'text-[9px] sm:text-[10px]'
+            }`}
+          >
             {hud.atLevelCap
               ? `Lv.${hud.level} 上限！找${worldMeta.elderName}突破`
               : `Lv.${hud.level}/${hud.levelCap} · EXP ${Math.floor(hud.exp)}/${hud.expNeeded}`}
@@ -252,124 +296,191 @@ export function HUD({
         </div>
 
         {/* World Level / Mode / Safe Zone / Realm / Water Status Row */}
-        <div className="flex flex-wrap items-center gap-1 text-[10px] font-semibold">
-          <span
-            data-testid="hud-world-level"
-            className={`rounded-md px-1.5 py-0.5 border tabular-nums ${
-              hud.worldId === 'world2'
-                ? 'bg-rose-950/85 border-rose-500/45 text-rose-200'
-                : hud.worldId === 'grand_city'
-                ? 'bg-amber-950/85 border-amber-400/45 text-amber-200'
-                : hud.worldId === 'dungeon'
-                ? 'bg-purple-950/85 border-purple-400/50 text-purple-200'
-                : 'bg-slate-950/85 border-emerald-500/40 text-emerald-200'
-            }`}
-          >
-            {hud.worldId === 'world2'
-              ? '🌋'
-              : hud.worldId === 'grand_city'
-              ? '🏰'
-              : hud.worldId === 'dungeon'
-              ? '🗼'
-              : '🌲'}{' '}
-            {hud.worldName} · 世界 Lv.{hud.worldLevel} (×{hud.worldDifficulty})
-          </span>
-          {hud.playMode === 'online' && (
-            <button
-              type="button"
-              tabIndex={-1}
-              data-testid="hud-online-badge"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onOpenSocial();
-              }}
-              className={`pointer-events-auto rounded-md px-1.5 py-0.5 border font-bold tabular-nums cursor-pointer transition-colors ${
-                onlineConnected && roomCode
-                  ? inParty
-                    ? 'bg-emerald-950/95 border-emerald-400/70 text-emerald-200 hover:bg-emerald-900'
-                    : 'bg-cyan-950/95 border-cyan-400/65 text-cyan-200 hover:bg-cyan-900'
-                  : 'bg-slate-900/90 border-slate-600 text-slate-300'
-              }`}
-              title="点击管理联机房间与组队 (P)"
-            >
-              {onlineConnected && roomCode
-                ? `🌐 ${roomCode} · ${roomRole === 'host' ? '房主' : '队员'}${
-                    inParty ? ` · 队伍${partyCount}/4` : partyCount > 1 ? ` · ${partyCount}人` : ''
-                  }`
-                : '🌐 连接中...'}
-            </button>
-          )}
-          <span className="rounded-md px-1.5 py-0.5 bg-slate-950/85 border border-fuchsia-400/40 text-fuchsia-200">
-            ✦ {hud.realmName}
-          </span>
-          {hud.inSafeZone && (
+        {compactLandscapeHud ? (
+          <div className="flex flex-col gap-0.5 text-[9.5px] font-semibold leading-tight">
+            <div className="flex items-center gap-1 rounded-md bg-slate-950/78 border border-white/10 px-1.5 py-0.5 overflow-hidden tabular-nums">
+              <span
+                data-testid="hud-world-level"
+                className={`truncate font-bold ${
+                  hud.worldId === 'world2'
+                    ? 'text-rose-200'
+                    : hud.worldId === 'grand_city'
+                    ? 'text-amber-200'
+                    : hud.worldId === 'dungeon'
+                    ? 'text-purple-200'
+                    : 'text-emerald-200'
+                }`}
+              >
+                {worldBadgeIcon} {hud.worldName} Lv.{hud.worldLevel}
+              </span>
+              <span className="text-slate-600 shrink-0">·</span>
+              <span className="shrink-0 text-fuchsia-200">✦{hud.realmName}</span>
+              <span className="text-slate-600 shrink-0">·</span>
+              <span
+                data-testid="hud-weather-badge"
+                title={`${hud.weather.label}：${hud.weather.effectSummary}`}
+                className="shrink-0 text-sky-200"
+              >
+                {hud.weather.icon}
+                {hud.weather.label}
+              </span>
+            </div>
+
+            {(hud.playMode === 'online' || hud.inSafeZone || hud.inWater || !hud.awakened) && (
+              <div className="flex items-center gap-1.5 px-1 text-[9.5px] leading-none truncate">
+                {hud.playMode === 'online' && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="hud-online-badge"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onOpenSocial();
+                    }}
+                    className={`pointer-events-auto rounded px-1 py-0.5 border font-bold tabular-nums cursor-pointer shrink-0 ${
+                      onlineConnected && roomCode
+                        ? inParty
+                          ? 'bg-emerald-950/90 border-emerald-400/65 text-emerald-200'
+                          : 'bg-cyan-950/90 border-cyan-400/60 text-cyan-200'
+                        : 'bg-slate-900/90 border-slate-600 text-slate-300'
+                    }`}
+                  >
+                    {onlineConnected && roomCode
+                      ? `🌐 ${roomCode}${inParty ? ` · ${partyCount}/4` : ''}`
+                      : '🌐 连接中'}
+                  </button>
+                )}
+                {hud.inSafeZone && (
+                  <span data-testid="hud-safe-zone" className="text-cyan-300 shrink-0">
+                    🛡️ 安全区
+                  </span>
+                )}
+                {hud.inWater && (
+                  <span className="text-sky-300 shrink-0">🌊 涉水-45%</span>
+                )}
+                {!hud.awakened && (
+                  <span className="text-amber-300 truncate">✨ 可觉醒转职</span>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1 text-[10px] font-semibold">
             <span
-              data-testid="hud-safe-zone"
-              className="rounded-md px-1.5 py-0.5 bg-cyan-950/90 border border-cyan-400/50 text-cyan-200"
+              data-testid="hud-world-level"
+              className={`rounded-md px-1.5 py-0.5 border tabular-nums ${
+                hud.worldId === 'world2'
+                  ? 'bg-rose-950/85 border-rose-500/45 text-rose-200'
+                  : hud.worldId === 'grand_city'
+                  ? 'bg-amber-950/85 border-amber-400/45 text-amber-200'
+                  : hud.worldId === 'dungeon'
+                  ? 'bg-purple-950/85 border-purple-400/50 text-purple-200'
+                  : 'bg-slate-950/85 border-emerald-500/40 text-emerald-200'
+              }`}
             >
-              🛡️ {worldMeta.cityName} · 安全区
+              {worldBadgeIcon} {hud.worldName} · 世界 Lv.{hud.worldLevel} (×{hud.worldDifficulty})
             </span>
-          )}
-          {!hud.awakened && (
-            <span className="rounded-md px-1.5 py-0.5 bg-amber-950/90 border border-amber-400/55 text-amber-200">
-              ✨ 找觉醒导师转职(40系)
+            {hud.playMode === 'online' && (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="hud-online-badge"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenSocial();
+                }}
+                className={`pointer-events-auto rounded-md px-1.5 py-0.5 border font-bold tabular-nums cursor-pointer transition-colors ${
+                  onlineConnected && roomCode
+                    ? inParty
+                      ? 'bg-emerald-950/95 border-emerald-400/70 text-emerald-200 hover:bg-emerald-900'
+                      : 'bg-cyan-950/95 border-cyan-400/65 text-cyan-200 hover:bg-cyan-900'
+                    : 'bg-slate-900/90 border-slate-600 text-slate-300'
+                }`}
+                title="点击管理联机房间与组队 (P)"
+              >
+                {onlineConnected && roomCode
+                  ? `🌐 ${roomCode} · ${roomRole === 'host' ? '房主' : '队员'}${
+                      inParty ? ` · 队伍${partyCount}/4` : partyCount > 1 ? ` · ${partyCount}人` : ''
+                    }`
+                  : '🌐 连接中...'}
+              </button>
+            )}
+            <span className="rounded-md px-1.5 py-0.5 bg-slate-950/85 border border-fuchsia-400/40 text-fuchsia-200">
+              ✦ {hud.realmName}
             </span>
-          )}
-          {hud.inWater && (
-            <span className="rounded-md px-1.5 py-0.5 bg-sky-950/90 border border-sky-400/50 text-sky-200">
-              🌊 涉水 -45%
+            {hud.inSafeZone && (
+              <span
+                data-testid="hud-safe-zone"
+                className="rounded-md px-1.5 py-0.5 bg-cyan-950/90 border border-cyan-400/50 text-cyan-200"
+              >
+                🛡️ {worldMeta.cityName} · 安全区
+              </span>
+            )}
+            {!hud.awakened && (
+              <span className="rounded-md px-1.5 py-0.5 bg-amber-950/90 border border-amber-400/55 text-amber-200">
+                ✨ 找觉醒导师转职(40系)
+              </span>
+            )}
+            {hud.inWater && (
+              <span className="rounded-md px-1.5 py-0.5 bg-sky-950/90 border border-sky-400/50 text-sky-200">
+                🌊 涉水 -45%
+              </span>
+            )}
+            <span
+              data-testid="hud-weather-badge"
+              title={`${hud.weather.label}：${hud.weather.effectSummary}`}
+              className={`rounded-md px-1.5 py-0.5 border tabular-nums ${
+                hud.weather.kind === 'thunderstorm'
+                  ? 'bg-indigo-950/90 border-amber-400/65 text-amber-200'
+                  : hud.weather.kind === 'drizzle'
+                  ? 'bg-sky-950/90 border-sky-400/55 text-sky-200'
+                  : hud.weather.kind === 'snow'
+                  ? 'bg-cyan-950/90 border-cyan-300/60 text-cyan-100'
+                  : hud.weather.kind === 'fog'
+                  ? 'bg-slate-900/90 border-slate-400/55 text-slate-200'
+                  : hud.weather.kind === 'breeze'
+                  ? 'bg-emerald-950/85 border-emerald-400/50 text-emerald-200'
+                  : 'bg-amber-950/85 border-amber-400/45 text-amber-200'
+              }`}
+            >
+              {hud.weather.icon} {hud.weather.label}
+              {hud.weather.kind !== 'clear' ? ` · ${hud.weather.effectSummary}` : ''}
             </span>
-          )}
-          <span
-            data-testid="hud-weather-badge"
-            title={`${hud.weather.label}：${hud.weather.effectSummary}`}
-            className={`rounded-md px-1.5 py-0.5 border tabular-nums ${
-              hud.weather.kind === 'thunderstorm'
-                ? 'bg-indigo-950/90 border-amber-400/65 text-amber-200'
-                : hud.weather.kind === 'drizzle'
-                ? 'bg-sky-950/90 border-sky-400/55 text-sky-200'
-                : hud.weather.kind === 'snow'
-                ? 'bg-cyan-950/90 border-cyan-300/60 text-cyan-100'
-                : hud.weather.kind === 'fog'
-                ? 'bg-slate-900/90 border-slate-400/55 text-slate-200'
-                : 'bg-amber-950/85 border-amber-400/45 text-amber-200'
-            }`}
-          >
-            {hud.weather.icon} {hud.weather.label}
-            {hud.weather.kind !== 'clear' ? ` · ${hud.weather.effectSummary}` : ''}
-          </span>
-        </div>
+          </div>
+        )}
 
         {/* Active Dungeon Floor Tracker */}
         {hud.dungeonFloor !== null && (
           <div
             data-testid="hud-dungeon-banner"
-            className="pointer-events-auto rounded-lg bg-purple-950/90 border border-purple-400/60 px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2 shadow-lg"
+            className={`pointer-events-auto rounded-lg bg-purple-950/90 border border-purple-400/60 flex items-center justify-between gap-1.5 shadow-lg ${
+              compactLandscapeHud ? 'px-2 py-1 text-[10px]' : 'px-2.5 py-1.5 text-[11px]'
+            }`}
           >
             <div className="min-w-0 truncate text-purple-100 font-bold tabular-nums">
-              🗼 试炼之塔 {hud.dungeonFloor}F ·{' '}
+              🗼 {compactLandscapeHud ? `${hud.dungeonFloor}F` : `试炼之塔 ${hud.dungeonFloor}F`} ·{' '}
               {hud.dungeonCleared
-                ? '已通关！北门已开'
-                : `剩余守卫 ${hud.dungeonMobsRemaining}${hud.boss ? ' + 首领' : ''}`}
+                ? '已通关'
+                : `余${hud.dungeonMobsRemaining}${hud.boss ? '+王' : ''}`}
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
               {hud.dungeonCleared && onEnterDungeonFloor && (
                 <button
                   type="button"
                   data-testid="next-dungeon-floor-btn"
                   onClick={() => onEnterDungeonFloor((hud.dungeonFloor ?? 1) + 1)}
-                  className="px-2 py-0.5 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[10px] font-black shrink-0 cursor-pointer"
+                  className="px-1.5 py-0.5 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[10px] font-black shrink-0 cursor-pointer"
                 >
-                  前往 {(hud.dungeonFloor ?? 1) + 1}F
+                  下层 {(hud.dungeonFloor ?? 1) + 1}F
                 </button>
               )}
               <button
                 type="button"
                 data-testid="exit-dungeon-btn"
                 onClick={onExitDungeon}
-                className="px-2 py-0.5 rounded bg-rose-500/85 hover:bg-rose-400 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                className="px-1.5 py-0.5 rounded bg-rose-500/85 hover:bg-rose-400 text-white text-[10px] font-bold shrink-0 cursor-pointer"
               >
-                脱离副本
+                脱离
               </button>
             </div>
           </div>
@@ -381,7 +492,7 @@ export function HUD({
             hud.atLevelCap && (!hud.activeQuest || !questDef?.isBreakthrough)
               ? 'border-pink-400/70'
               : 'border-slate-700/60'
-          } ${compactHud ? 'px-2 py-1 text-[10px]' : 'mt-0.5 px-3 py-2 text-xs'}`}
+          } ${compactHud ? 'px-2 py-0.5 text-[10px]' : 'mt-0.5 px-3 py-2 text-xs'}`}
         >
           {questDef && hud.activeQuest ? (
             <div>
@@ -394,20 +505,22 @@ export function HUD({
                     hud.activeQuest.completed ? 'text-emerald-400' : 'text-amber-300'
                   }`}
                 >
-                  {hud.activeQuest.progress}/{questDef.target}
+                  {questDef.altTarget
+                    ? `王${hud.activeQuest.progress}/${questDef.target}·怪${hud.activeQuest.altProgress ?? 0}/${questDef.altTarget}`
+                    : `${hud.activeQuest.progress}/${questDef.target}`}
                 </span>
               </div>
               {!compactHud && (
                 <div className="mt-1 text-[11px] text-slate-400">
                   {hud.activeQuest.completed
-                    ? `已完成！找${worldMeta.elderName}领奖${questDef.isBreakthrough ? '突破' : ''} (F)`
+                    ? `已完成！找${worldMeta.elderName}领奖${questDef.isBreakthrough ? '突破' : ''} (${kb.interact})`
                     : questDef.desc}
                 </div>
               )}
             </div>
           ) : hud.atLevelCap ? (
             <div className="text-[10px] sm:text-[11px] text-pink-300 font-semibold truncate">
-              🌟 已达 Lv.{hud.levelCap}！找{worldMeta.elderName}接取破境试炼
+              🌟 已达 Lv.{hud.levelCap}！找{worldMeta.elderName}突破
             </div>
           ) : (
             <div className="text-[10px] sm:text-[11px] text-slate-400 truncate">
@@ -454,14 +567,18 @@ export function HUD({
               isPortrait
                 ? 'top-[196px]'
                 : compactLandscapeHud
-                ? viewportW >= 740
-                  ? 'top-2.5'
-                  : 'top-[116px]'
+                ? viewportW >= 660
+                  ? 'top-2'
+                  : 'top-[104px]'
                 : 'top-3'
             }`}
           >
             <div
-              className={`relative px-3.5 py-1 sm:px-4 sm:py-1.5 rounded-xl border text-center min-w-[118px] sm:min-w-[144px] transition-transform duration-150 ${
+              className={`relative rounded-xl border text-center transition-transform duration-150 ${
+                compactLandscapeHud
+                  ? 'px-3 py-0.5 min-w-[104px]'
+                  : 'px-3.5 py-1 sm:px-4 sm:py-1.5 min-w-[118px] sm:min-w-[144px]'
+              } ${
                 isGolden ? 'scale-105' : isTier3 ? 'scale-[1.02]' : ''
               } ${boxTone}`}
             >
@@ -476,7 +593,11 @@ export function HUD({
                   </span>
                 ))}
               <div className="flex items-baseline justify-center gap-1.5 leading-none">
-                <span className="text-lg sm:text-2xl font-black tabular-nums tracking-tight [text-shadow:0_2px_6px_rgba(0,0,0,0.85)]">
+                <span
+                  className={`${
+                    compactLandscapeHud ? 'text-base sm:text-lg' : 'text-lg sm:text-2xl'
+                  } font-black tabular-nums tracking-tight [text-shadow:0_2px_6px_rgba(0,0,0,0.85)]`}
+                >
                   {c}
                 </span>
                 <span className="text-[11px] sm:text-xs font-extrabold tracking-[0.14em] uppercase">
@@ -502,9 +623,13 @@ export function HUD({
               ? 'top-[254px] w-[min(320px,86vw)]'
               : 'top-[200px] w-[min(320px,86vw)]'
             : compactLandscapeHud
-            ? hud.comboCount > 0 && viewportW < 740
-              ? 'top-[174px] w-[min(340px,46vw)]'
-              : 'top-[118px] w-[min(340px,46vw)]'
+            ? viewportW >= 660
+              ? hud.comboCount > 0
+                ? 'top-[52px] w-[min(290px,38vw)]'
+                : 'top-2.5 w-[min(310px,40vw)]'
+              : hud.comboCount > 0
+              ? 'top-[146px] w-[min(260px,46vw)]'
+              : 'top-[102px] w-[min(260px,46vw)]'
             : viewportW < 1180
             ? hud.comboCount > 0
               ? 'top-[72px] w-[min(410px,42vw)]'
@@ -524,13 +649,16 @@ export function HUD({
                 </span>
               ) : null}
             </div>
-            <div className="h-3 sm:h-4 rounded-lg bg-slate-950/85 border border-rose-500/55 overflow-hidden shadow-[0_0_16px_rgba(244,63,94,0.35)]">
+            <div className="relative h-4 sm:h-5 rounded-lg bg-slate-950/85 border border-rose-500/55 overflow-hidden shadow-[0_0_16px_rgba(244,63,94,0.35)]">
               <div
                 className="h-full w-full origin-left bg-gradient-to-r from-red-900 via-red-500 to-rose-300"
                 style={{
-                  transform: `scaleX(${Math.max(0, Math.min(1, hud.boss.hp / hud.boss.maxHp))})`,
+                  transform: `scaleX(${Math.max(0, Math.min(1, hud.boss.hp / Math.max(1, hud.boss.maxHp)))})`,
                 }}
               />
+              <span className="absolute inset-0 flex items-center justify-center text-[10px] sm:text-xs font-bold text-white tabular-nums drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]">
+                {formatHpCompact(hud.boss.hp)} / {formatHpCompact(hud.boss.maxHp)}
+              </span>
             </div>
           </>
         )}
@@ -543,7 +671,7 @@ export function HUD({
           isPortrait
             ? 'flex-col items-end gap-1.5 w-[96px]'
             : compactLandscapeHud
-            ? 'flex-row items-start gap-2'
+            ? 'flex-col items-end gap-1'
             : 'flex-col items-end gap-2'
         }`}
       >
@@ -632,6 +760,28 @@ export function HUD({
               >
                 <Save className="w-3.5 h-3.5 text-emerald-300" />
               </button>
+              {hud.playMode === 'singleplayer' && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-checkin-btn"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onOpenCheckIn();
+                  }}
+                  aria-label="每日签到"
+                  className={`relative w-7 h-7 rounded-lg bg-slate-950/85 hover:bg-slate-800 border flex items-center justify-center cursor-pointer ${
+                    hud.canClaimDailyCheckIn
+                      ? 'border-amber-400/80 text-amber-300'
+                      : 'border-slate-600/70 text-slate-300'
+                  }`}
+                >
+                  <Gift className="w-3.5 h-3.5" />
+                  {hud.canClaimDailyCheckIn && (
+                    <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400" />
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 tabIndex={-1}
@@ -640,7 +790,9 @@ export function HUD({
                   onOpenPause();
                 }}
                 aria-label="暂停菜单 (ESC)"
-                className="col-span-2 h-7 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center gap-1 text-[10px] font-bold text-amber-300 cursor-pointer"
+                className={`${
+                  hud.playMode === 'singleplayer' ? 'col-span-1' : 'col-span-2'
+                } h-7 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center gap-1 text-[10px] font-bold text-amber-300 cursor-pointer`}
               >
                 <Pause className="w-3 h-3" />
                 菜单
@@ -650,8 +802,16 @@ export function HUD({
             <div className="w-full rounded-xl bg-slate-950/84 border border-white/12 px-2 py-1 text-[9.5px] text-slate-300 leading-tight tabular-nums shadow-lg">
               <div className="flex items-center justify-between border-b border-slate-800 pb-0.5 mb-0.5 gap-1">
                 <span className="font-semibold text-slate-100 truncate">{cls.name}</span>
-                <span className="text-amber-300 shrink-0">
+                <span className="text-amber-300 shrink-0 inline-flex items-center gap-1">
                   {PHASE_ICON[hud.timeOfDay.phase]}
+                  {hud.showFps && hud.fps !== null && (
+                    <span
+                      data-testid="hud-fps-badge"
+                      className="text-emerald-300 font-bold"
+                    >
+                      {hud.fps}FPS
+                    </span>
+                  )}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-x-1.5 gap-y-0.5">
@@ -676,132 +836,176 @@ export function HUD({
           </>
         ) : compactLandscapeHud ? (
           <>
-            {/* Compact Landscape Mobile: Stats Card beside Minimap */}
-            <div className="rounded-xl bg-slate-950/82 border border-white/12 px-2.5 py-1.5 text-[10px] text-slate-300 leading-snug tabular-nums shadow-lg min-w-[154px]">
-              <div className="flex justify-between items-center border-b border-slate-800 pb-1 mb-1 gap-1.5">
-                <span className="font-semibold text-slate-100 truncate">{cls.name}</span>
-                <span className="text-amber-300 font-medium shrink-0">
-                  {PHASE_ICON[hud.timeOfDay.phase]} {hud.timeOfDay.clockText} · 世界Lv.{hud.worldLevel}
+            {/* Compact Landscape Mobile: 3x2 Utility Buttons beside Minimap (capped <=80px tall) */}
+            <div className="flex items-start gap-1.5">
+              <div className="grid grid-cols-3 gap-1 pointer-events-auto">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleMute();
+                  }}
+                  aria-label={hud.muted ? '开启音效 (M)' : '静音音效 (M)'}
+                  className={`${landscapeButtonSizeClass} rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center text-slate-200 cursor-pointer`}
+                >
+                  {hud.muted ? (
+                    <VolumeX className="w-4 h-4 text-rose-400" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-sky-300" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onOpenDungeon();
+                  }}
+                  aria-label="试炼之塔副本"
+                  className={`${landscapeButtonSizeClass} rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-amber-400/50 flex items-center justify-center text-amber-300 cursor-pointer`}
+                >
+                  <Building2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onOpenSocial();
+                  }}
+                  aria-label="好友组队与交易"
+                  className={`relative ${landscapeButtonSizeClass} rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-cyan-400/50 flex items-center justify-center text-cyan-300 cursor-pointer`}
+                >
+                  <Users className="w-4 h-4" />
+                  {partyCount > 0 && (
+                    <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-cyan-400 text-slate-950 text-[8px] font-black flex items-center justify-center">
+                      {partyCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onManualSave();
+                  }}
+                  aria-label="立即保存存档"
+                  className={`${landscapeButtonSizeClass} rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center text-slate-200 cursor-pointer`}
+                >
+                  <Save className="w-4 h-4 text-emerald-300" />
+                </button>
+                {hud.playMode === 'singleplayer' && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="hud-checkin-btn"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onOpenCheckIn();
+                    }}
+                    aria-label="每日签到"
+                    className={`relative ${landscapeButtonSizeClass} rounded-lg bg-slate-950/85 hover:bg-slate-800 border flex items-center justify-center cursor-pointer ${
+                      hud.canClaimDailyCheckIn
+                        ? 'border-amber-400/80 text-amber-300'
+                        : 'border-slate-600/70 text-slate-300'
+                    }`}
+                  >
+                    <Gift className="w-4 h-4" />
+                    {hud.canClaimDailyCheckIn && (
+                      <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400" />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onOpenPause();
+                  }}
+                  aria-label="暂停菜单 (ESC)"
+                  className={`${
+                    hud.playMode === 'singleplayer'
+                      ? landscapeButtonSizeClass
+                      : landscapeSpanTwoBtnClass
+                  } rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center gap-1 text-[10px] font-bold text-amber-300 cursor-pointer`}
+                >
+                  <Pause className="w-4 h-4" />
+                  {hud.playMode !== 'singleplayer' && <span>菜单</span>}
+                </button>
+              </div>
+
+              {/* Minimap */}
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="minimap-expand-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenWorldMap();
+                }}
+                aria-label="展开世界大地图 (N)"
+                title={`点击展开全境大地图 (N)${typeof hud.mapExploredPct === 'number' ? ` · 已探索 ${hud.mapExploredPct}%` : ''}`}
+                className="relative pointer-events-auto rounded-xl overflow-hidden border-2 border-white/25 hover:border-emerald-400/75 shadow-xl bg-[#070b10] cursor-pointer transition-colors"
+              >
+                <canvas
+                  ref={minimapRef}
+                  width={156}
+                  height={156}
+                  className={landscapeMinimapSizeClass}
+                />
+                <span className="absolute bottom-0.5 right-0.5 px-1 py-0.5 rounded bg-slate-950/85 border border-white/15 text-[8.5px] font-bold text-emerald-300 flex items-center gap-0.5 leading-none">
+                  <Maximize2 className="w-2.5 h-2.5" />
+                  {typeof hud.mapExploredPct === 'number' ? `${hud.mapExploredPct}%` : '地图'}
                 </span>
-              </div>
-              <div className="grid grid-cols-2 gap-x-2.5 gap-y-0.5">
-                <div className="flex justify-between">
-                  <span>攻</span>
-                  <strong className="text-white">{Math.round(hud.atk)}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span>防</span>
-                  <strong className="text-white">{Math.round(hud.def)}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span>金</span>
-                  <strong className="text-amber-400">{hud.gold}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span>魂</span>
-                  <strong className="text-sky-300">💠{hud.soulStones}</strong>
-                </div>
-              </div>
+              </button>
             </div>
 
-            {/* Utility Buttons (Compact Landscape) */}
-            <div className="grid grid-cols-2 gap-1 pointer-events-auto">
+            {/* Slim Single-Line Telemetry Strip (always visible without expanding horizontally) */}
+            <div className="flex items-center justify-end gap-2 rounded-md bg-slate-950/80 border border-white/10 px-2 py-0.5 text-[9.5px] text-slate-200 tabular-nums shadow">
+              <span>⚔️{Math.round(hud.atk)}</span>
+              <span>🛡️{Math.round(hud.def)}</span>
+              <span className="text-amber-300 font-bold">💰{hud.gold}</span>
+              <span className="text-sky-300 font-bold">💠{hud.soulStones}</span>
+              <span className="text-amber-200">
+                {PHASE_ICON[hud.timeOfDay.phase]}
+                {hud.timeOfDay.stageLabel ? `${hud.timeOfDay.stageLabel} ` : ''}
+                {hud.timeOfDay.clockText}
+              </span>
+              {hud.showFps && hud.fps !== null && (
+                <span
+                  data-testid="hud-fps-badge"
+                  className="text-emerald-300 font-bold border-l border-white/15 pl-1.5"
+                >
+                  {hud.fps} FPS
+                </span>
+              )}
+            </div>
+
+            {/* Honor-of-Kings-style Landscape Bag Button cleanly docked below Map & Time */}
+            {showTouchControls && (
               <button
                 type="button"
                 tabIndex={-1}
+                data-testid="landscape-bag-btn"
                 onClick={(e) => {
                   e.currentTarget.blur();
-                  onToggleMute();
+                  onToggleInventory();
                 }}
-                aria-label={hud.muted ? '开启音效 (M)' : '静音音效 (M)'}
-                className="w-8 h-8 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center text-slate-200 cursor-pointer"
+                aria-label={`打开背包与装备栏 (${hud.inventory.length})`}
+                className="pointer-events-auto relative min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-950/88 hover:bg-slate-800 border border-amber-400/65 text-amber-200 text-[11px] font-bold flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors"
               >
-                {hud.muted ? (
-                  <VolumeX className="w-3.5 h-3.5 text-rose-400" />
-                ) : (
-                  <Volume2 className="w-3.5 h-3.5 text-sky-300" />
-                )}
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onOpenDungeon();
-                }}
-                aria-label="试炼之塔副本"
-                className="w-8 h-8 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-amber-400/50 flex items-center justify-center text-amber-300 cursor-pointer"
-              >
-                <Building2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onOpenSocial();
-                }}
-                aria-label="好友组队与交易"
-                className="relative w-8 h-8 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-cyan-400/50 flex items-center justify-center text-cyan-300 cursor-pointer"
-              >
-                <Users className="w-3.5 h-3.5" />
-                {partyCount > 0 && (
-                  <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-cyan-400 text-slate-950 text-[8px] font-black flex items-center justify-center">
-                    {partyCount}
+                <Backpack className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>背包</span>
+                {hud.inventory.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[9.5px] font-black leading-none tabular-nums">
+                    {hud.inventory.length}
                   </span>
                 )}
               </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onManualSave();
-                }}
-                aria-label="立即保存存档"
-                className="w-8 h-8 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center text-slate-200 cursor-pointer"
-              >
-                <Save className="w-3.5 h-3.5 text-emerald-300" />
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onOpenPause();
-                }}
-                aria-label="暂停菜单 (ESC)"
-                className="col-span-2 h-7 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center gap-1 text-[10px] font-bold text-amber-300 cursor-pointer"
-              >
-                <Pause className="w-3 h-3" />
-                暂停
-              </button>
-            </div>
-
-            {/* Minimap (Compact 96px) */}
-            <button
-              type="button"
-              tabIndex={-1}
-              data-testid="minimap-expand-btn"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onOpenWorldMap();
-              }}
-              aria-label="展开世界大地图 (N)"
-              title={`点击展开全境大地图 (N)${typeof hud.mapExploredPct === 'number' ? ` · 已探索 ${hud.mapExploredPct}%` : ''}`}
-              className="relative pointer-events-auto rounded-xl overflow-hidden border-2 border-white/25 hover:border-emerald-400/75 shadow-xl bg-[#070b10] cursor-pointer transition-colors"
-            >
-              <canvas
-                ref={minimapRef}
-                width={156}
-                height={156}
-                className="block w-[96px] h-[96px]"
-              />
-              <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-slate-950/85 border border-white/15 text-[9px] font-bold text-emerald-300 flex items-center gap-0.5 leading-none">
-                <Maximize2 className="w-2.5 h-2.5" />
-                {typeof hud.mapExploredPct === 'number' ? `${hud.mapExploredPct}%` : '地图'}
-              </span>
-            </button>
+            )}
           </>
         ) : (
           <>
@@ -815,8 +1019,8 @@ export function HUD({
                     e.currentTarget.blur();
                     onToggleMute();
                   }}
-                  aria-label={hud.muted ? '开启音效 (M)' : '静音音效 (M)'}
-                  title={hud.muted ? '开启音效 (M)' : '静音音效 (M)'}
+                  aria-label={hud.muted ? `开启音效 (${kb.mute})` : `静音音效 (${kb.mute})`}
+                  title={hud.muted ? `开启音效 (${kb.mute})` : `静音音效 (${kb.mute})`}
                   className="w-9 h-9 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-slate-600/70 flex items-center justify-center text-slate-200 transition-colors cursor-pointer"
                 >
                   {hud.muted ? (
@@ -833,8 +1037,8 @@ export function HUD({
                     e.currentTarget.blur();
                     onOpenDungeon();
                   }}
-                  aria-label="试炼之塔副本 (T)"
-                  title="打开无尽试炼之塔副本 1F-∞ (快捷键 T)"
+                  aria-label={`试炼之塔副本 (${kb.dungeon})`}
+                  title={`打开无尽试炼之塔副本 1F-∞ (快捷键 ${kb.dungeon})`}
                   className="w-9 h-9 rounded-lg bg-slate-950/85 hover:bg-slate-800 border border-amber-400/50 flex items-center justify-center text-amber-300 transition-colors cursor-pointer"
                 >
                   <Building2 className="w-4 h-4" />
@@ -847,8 +1051,8 @@ export function HUD({
                     e.currentTarget.blur();
                     onOpenSocial();
                   }}
-                  aria-label="好友组队与交易 (P)"
-                  title="打开好友 / 冒险组队 / 交易面板 (快捷键 P)"
+                  aria-label={`好友组队与交易 (${kb.social})`}
+                  title={`打开好友 / 冒险组队 / 交易面板 (快捷键 ${kb.social})`}
                   className={`relative w-9 h-9 rounded-lg bg-slate-950/85 hover:bg-slate-800 border flex items-center justify-center transition-colors cursor-pointer ${
                     inParty
                       ? 'border-emerald-400/75 text-emerald-300'
@@ -879,6 +1083,29 @@ export function HUD({
                 >
                   <Save className="w-4 h-4 text-emerald-300" />
                 </button>
+                {hud.playMode === 'singleplayer' && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="hud-checkin-btn"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onOpenCheckIn();
+                    }}
+                    aria-label="每日签到（单机单世界独立计算）"
+                    title="每日签到（单机各世界每 24 小时可领取金币或药水）"
+                    className={`relative w-9 h-9 rounded-lg bg-slate-950/85 hover:bg-slate-800 border flex items-center justify-center transition-colors cursor-pointer ${
+                      hud.canClaimDailyCheckIn
+                        ? 'border-amber-400/80 text-amber-300'
+                        : 'border-slate-600/70 text-slate-300'
+                    }`}
+                  >
+                    <Gift className="w-4 h-4" />
+                    {hud.canClaimDailyCheckIn && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-slate-950" />
+                    )}
+                  </button>
+                )}
                 <button
                   type="button"
                   tabIndex={-1}
@@ -903,8 +1130,8 @@ export function HUD({
                   e.currentTarget.blur();
                   onOpenWorldMap();
                 }}
-                aria-label="展开世界大地图 (N)"
-                title={`点击展开全境大地图 (快捷键 N)${typeof hud.mapExploredPct === 'number' ? ` · 已探索 ${hud.mapExploredPct}%` : ''}`}
+                aria-label={`展开世界大地图 (${kb.worldMap})`}
+                title={`点击展开全境大地图 (快捷键 ${kb.worldMap})${typeof hud.mapExploredPct === 'number' ? ` · 已探索 ${hud.mapExploredPct}%` : ''}`}
                 className="relative pointer-events-auto rounded-xl overflow-hidden border-2 border-white/25 hover:border-emerald-400/75 shadow-xl bg-[#070b10] cursor-pointer transition-colors group"
               >
                 <canvas
@@ -920,13 +1147,13 @@ export function HUD({
                 )}
                 <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-slate-950/85 border border-white/15 group-hover:border-emerald-400/60 text-[10px] font-bold text-emerald-300 flex items-center gap-1 leading-none shadow">
                   <Maximize2 className="w-3 h-3" />
-                  大地图 N
+                  大地图 {kb.worldMap}
                 </span>
               </button>
             </div>
 
             {/* Character, Time-of-Day & World Level Panel (Desktop) */}
-            <div className="w-[172px] rounded-xl bg-slate-950/82 border border-white/12 px-3 py-2.5 text-xs text-slate-300 leading-relaxed tabular-nums shadow-lg">
+            <div className="w-[194px] rounded-xl bg-slate-950/82 border border-white/12 px-3 py-2.5 text-xs text-slate-300 leading-relaxed tabular-nums shadow-lg">
               <div className="border-b border-slate-800 pb-1.5 mb-1.5">
                 <div className="flex justify-between items-center gap-1">
                   <span className="font-semibold text-slate-100 truncate">{cls.name}</span>
@@ -934,8 +1161,24 @@ export function HUD({
                     世界 Lv.{hud.worldLevel}
                   </span>
                 </div>
-                <div className="text-[11px] text-amber-300 font-medium mt-0.5">
-                  {PHASE_ICON[hud.timeOfDay.phase]} {hud.timeOfDay.phase} {hud.timeOfDay.clockText}
+                <div className="flex items-center justify-between gap-1.5 text-[11px] text-amber-300 font-medium mt-0.5">
+                  <span className="whitespace-nowrap">
+                    {PHASE_ICON[hud.timeOfDay.phase]} {hud.timeOfDay.stageLabel ?? hud.timeOfDay.phase}{' '}
+                    {hud.timeOfDay.clockText}
+                  </span>
+                  {hud.showFps && hud.fps !== null && (
+                    <span
+                      data-testid="hud-fps-badge"
+                      className="shrink-0 rounded px-1.5 py-0.5 bg-emerald-950/85 border border-emerald-400/45 text-[10px] font-bold text-emerald-300 leading-none tabular-nums"
+                      title={
+                        hud.frameMs !== null
+                          ? `平均帧率 ${hud.fps} FPS · 帧耗时 ${hud.frameMs.toFixed(1)} ms`
+                          : `实时帧率 ${hud.fps} FPS`
+                      }
+                    >
+                      {hud.fps} FPS
+                    </span>
+                  )}
                 </div>
                 <div className="text-[10.5px] text-sky-300/95 font-medium mt-0.5 truncate" title={hud.weather.effectSummary}>
                   {hud.weather.icon} {hud.weather.label} · {hud.weather.effectSummary}
@@ -1004,11 +1247,11 @@ export function HUD({
       {/* Desktop Skill (4 Active Skills + Basic + Dash + Potion + Bag) & Quick Party/Tower Dock */}
       {!showTouchControls ? (
         <>
-          <div className="absolute safe-hud-bl flex items-center gap-1 sm:gap-1.5 pointer-events-auto max-w-[calc(100vw-24px)]">
+          <div className="absolute safe-hud-bl flex items-center gap-1 sm:gap-1.5 pointer-events-auto max-w-[calc(100vw-24px)] overflow-x-auto game-scroll-x pb-0.5">
             <SkillButton
               icon={cls.basicAttackIcon}
               label={cls.basicAttackName.slice(0, 3)}
-              hotkey="左键/J"
+              hotkey={`左键/${kb.attack}`}
               tone="steel"
               cdRatio={hud.cdBasic}
               onClick={() => onTriggerSkill('basic', 'mouse')}
@@ -1016,7 +1259,7 @@ export function HUD({
             <SkillButton
               icon={cls.skills[0].icon}
               label={cls.skills[0].name.slice(0, 4)}
-              hotkey="Q/1"
+              hotkey={kb.skill1}
               tone="rune"
               skillLv={hud.skillLevels[0]}
               dimmed={hud.mp < cls.skills[0].mpCost}
@@ -1026,7 +1269,7 @@ export function HUD({
             <SkillButton
               icon={cls.skills[1].icon}
               label={cls.skills[1].name.slice(0, 4)}
-              hotkey="E/2"
+              hotkey={kb.skill2}
               tone="rune"
               skillLv={hud.skillLevels[1]}
               dimmed={hud.mp < cls.skills[1].mpCost}
@@ -1036,7 +1279,7 @@ export function HUD({
             <SkillButton
               icon={cls.skills[2].icon}
               label={cls.skills[2].name.slice(0, 4)}
-              hotkey="C/3"
+              hotkey={kb.skill3}
               tone="arcane"
               skillLv={hud.skillLevels[2]}
               dimmed={hud.mp < cls.skills[2].mpCost}
@@ -1046,7 +1289,7 @@ export function HUD({
             <SkillButton
               icon={cls.skills[3].icon}
               label={cls.skills[3].name.slice(0, 4)}
-              hotkey="V/4"
+              hotkey={kb.skill4}
               tone="ultimate"
               skillLv={hud.skillLevels[3]}
               dimmed={hud.mp < cls.skills[3].mpCost}
@@ -1056,7 +1299,7 @@ export function HUD({
             <SkillButton
               icon="💨"
               label="冲刺"
-              hotkey="Space"
+              hotkey={kb.dash}
               tone="sky"
               cdRatio={hud.cdDash}
               onClick={() => onTriggerSkill('dash', 'mouse')}
@@ -1064,7 +1307,7 @@ export function HUD({
             <SkillButton
               icon="🧪"
               label={`药水(${hud.potions})`}
-              hotkey="R"
+              hotkey={kb.potion}
               tone="emerald"
               dimmed={hud.potions <= 0}
               cdRatio={hud.cdPot}
@@ -1077,12 +1320,12 @@ export function HUD({
                 e.currentTarget.blur();
                 onToggleInventory();
               }}
-              aria-label="打开背包与装备栏 (B)"
-              className="group relative w-[52px] h-[60px] sm:w-[60px] sm:h-[68px] rounded-xl bg-gradient-to-b from-[#1d1812]/95 via-[#110e0c]/95 to-[#080708]/98 hover:from-[#292116] border border-amber-400/55 ring-1 ring-inset ring-amber-200/15 flex flex-col items-center justify-between py-1.5 text-slate-100 text-[10px] shadow-[0_8px_20px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(251,191,36,0.2)] cursor-pointer transition-all"
+              aria-label={`打开背包与装备栏 (${kb.inventory})`}
+              className="group relative shrink-0 w-[52px] h-[60px] sm:w-[60px] sm:h-[68px] rounded-xl bg-gradient-to-b from-[#1d1812]/95 via-[#110e0c]/95 to-[#080708]/98 hover:from-[#292116] border border-amber-400/55 ring-1 ring-inset ring-amber-200/15 flex flex-col items-center justify-between py-1.5 text-slate-100 text-[10px] shadow-[0_8px_20px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(251,191,36,0.2)] cursor-pointer transition-all"
             >
               <div className="w-full px-1 flex items-center justify-end leading-none">
                 <span className="text-[8px] sm:text-[9px] font-bold bg-amber-400/20 border border-amber-300/30 text-amber-200 rounded px-1 py-0.5 tabular-nums">
-                  B
+                  {kb.inventory}
                 </span>
               </div>
               <Backpack className="w-5 h-5 text-amber-300 drop-shadow-[0_2px_6px_rgba(251,191,36,0.4)] group-hover:scale-105 transition-transform" />
@@ -1095,7 +1338,7 @@ export function HUD({
             </button>
           </div>
 
-          {/* Desktop Bottom-Right Quick Dock: Trial Tower (T) & Party/Social (P) */}
+          {/* Desktop Bottom-Right Quick Dock: Trial Tower & Party/Social */}
           {viewportW >= 820 && (
             <div className="absolute safe-hud-br flex items-center gap-2 pointer-events-auto">
               <button
@@ -1107,12 +1350,12 @@ export function HUD({
                   onOpenDungeon();
                 }}
                 className="px-3 py-2 rounded-xl bg-gradient-to-b from-[#1e1726]/95 to-[#0e0b14]/96 hover:from-[#2b2038] border border-amber-400/55 text-amber-200 text-xs font-bold shadow-[0_8px_20px_rgba(0,0,0,0.65)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                title="开启试炼之塔多层挑战 (快捷键 T)"
+                title={`开启试炼之塔多层挑战 (快捷键 ${kb.dungeon})`}
               >
                 <Building2 className="w-3.5 h-3.5 text-amber-300" />
                 <span>试炼塔</span>
                 <kbd className="px-1 py-0.5 rounded bg-black/45 border border-white/15 text-[10px] text-amber-300 font-mono">
-                  T
+                  {kb.dungeon}
                 </kbd>
               </button>
 
@@ -1129,7 +1372,7 @@ export function HUD({
                     ? 'from-[#102620]/95 to-[#081512]/96 hover:from-[#15352c] border-emerald-400/65 text-emerald-200'
                     : 'from-[#101e2b]/95 to-[#080f18]/96 hover:from-[#152b3f] border-cyan-400/55 text-cyan-200'
                 }`}
-                title="管理联机房间队伍与好友 (快捷键 P)"
+                title={`管理联机房间队伍与好友 (快捷键 ${kb.social})`}
               >
                 <Users className="w-3.5 h-3.5" />
                 <span>
@@ -1140,7 +1383,7 @@ export function HUD({
                     : '组队社交'}
                 </span>
                 <kbd className="px-1 py-0.5 rounded bg-black/45 border border-white/15 text-[10px] font-mono">
-                  P
+                  {kb.social}
                 </kbd>
               </button>
             </div>
@@ -1149,16 +1392,32 @@ export function HUD({
       ) : (
         !modalOpen && (
           <>
-            <div className="absolute safe-hud-bl">
+            <div
+              className="absolute safe-hud-bl"
+              style={
+                ultraCompactTouch || (!isPortrait && viewportH < 410)
+                  ? { bottom: 'max(8px, var(--sab))', left: 'max(10px, var(--sal))' }
+                  : undefined
+              }
+            >
               <VirtualJoystick
-                compact={compactPortraitTouch}
+                baseSize={touchLayout.joystickBase}
+                knobSize={touchLayout.joystickKnob}
+                maxRadius={touchLayout.joystickMaxRadius}
                 onVectorChange={onJoystickVector}
               />
             </div>
-            <div className="absolute safe-hud-br">
+            <div
+              className="absolute safe-hud-br"
+              style={
+                ultraCompactTouch || (!isPortrait && viewportH < 410)
+                  ? { bottom: 'max(8px, var(--sab))', right: 'max(10px, var(--sar))' }
+                  : undefined
+              }
+            >
               <MobileControls
                 hud={hud}
-                compact={compactPortraitTouch}
+                layout={touchLayout}
                 onAttackHold={onVirtualAttackHold}
                 onTriggerSkill={(slot) => onTriggerSkill(slot, 'virtual')}
                 onToggleInventory={onToggleInventory}
@@ -1172,13 +1431,16 @@ export function HUD({
       {!modalOpen && hud.nearSignpost && (
         <div
           data-testid="signpost-card"
-          className={`absolute left-1/2 -translate-x-1/2 z-20 pointer-events-none w-[min(272px,78vw)] rounded-xl bg-[#101824]/88 border border-emerald-400/55 px-2.5 py-1.5 shadow-xl ${
+          className={`absolute -translate-x-1/2 z-20 pointer-events-none rounded-xl bg-[#101824]/88 border border-emerald-400/55 px-2.5 py-1.5 shadow-xl ${
             isPortrait && showTouchControls
-              ? 'bottom-[238px]'
-              : (!showTouchControls && viewportW >= 1120) ||
-                (!isPortrait && showTouchControls && viewportW >= 640)
-              ? 'bottom-[50px]'
-              : 'bottom-[122px]'
+              ? `left-1/2 ${ultraCompactTouch ? 'bottom-[198px]' : 'bottom-[228px]'} w-[min(272px,78vw)]`
+              : !showTouchControls && viewportW >= 1120
+              ? 'left-1/2 bottom-[50px] w-[min(272px,78vw)]'
+              : !isPortrait && showTouchControls && viewportW >= 620
+              ? `${
+                  viewportW < 1024 ? 'left-[calc(50%-72px)]' : 'left-1/2'
+                } bottom-[48px] w-[min(230px,max(176px,calc(100vw-400px)))]`
+              : 'left-1/2 bottom-[122px] w-[min(272px,78vw)]'
           }`}
         >
           <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-300">
@@ -1199,13 +1461,16 @@ export function HUD({
       {/* Bottom-Center: Accessible NPC, Altar, Signpost & Portal Interaction Prompt */}
       {!modalOpen && hud.nearInteract && (
         <div
-          className={`absolute left-1/2 -translate-x-1/2 z-20 pointer-events-auto max-w-[min(240px,72vw)] ${
+          className={`absolute -translate-x-1/2 z-20 pointer-events-auto max-w-[min(220px,68vw)] ${
             isPortrait && showTouchControls
-              ? 'bottom-[204px]'
-              : (!showTouchControls && viewportW >= 1120) ||
-                (!isPortrait && showTouchControls && viewportW >= 640)
-              ? 'bottom-4'
-              : 'bottom-[88px]'
+              ? `left-1/2 ${ultraCompactTouch ? 'bottom-[164px]' : 'bottom-[194px]'}`
+              : !showTouchControls && viewportW >= 1120
+              ? 'left-1/2 bottom-3.5'
+              : !isPortrait && showTouchControls && viewportW >= 620
+              ? `${viewportW < 1024 ? 'left-[calc(50%-72px)]' : 'left-1/2'} bottom-3`
+              : !isPortrait && showTouchControls
+              ? 'left-1/2 bottom-[168px]'
+              : 'left-1/2 bottom-[88px]'
           }`}
         >
           <button
@@ -1236,7 +1501,8 @@ export function HUD({
               showTouchControls,
               hud.atLevelCap,
               hud.dungeonFloor,
-              hud.dungeonCleared
+              hud.dungeonCleared,
+              kb.interact
             )}
           </button>
         </div>
@@ -1304,7 +1570,7 @@ const SkillButton = memo(function SkillButton({
         onClick();
       }}
       aria-label={`${label} (${hotkey})`}
-      className={`group relative w-[52px] h-[60px] sm:w-[60px] sm:h-[68px] rounded-xl bg-gradient-to-b border ring-1 ring-inset flex flex-col items-center justify-between py-1.5 text-slate-100 text-[9.5px] sm:text-[10px] overflow-hidden shadow-[0_8px_20px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.1)] cursor-pointer transition-all ${
+      className={`group relative shrink-0 w-[52px] h-[60px] sm:w-[60px] sm:h-[68px] rounded-xl bg-gradient-to-b border ring-1 ring-inset flex flex-col items-center justify-between py-1.5 text-slate-100 text-[9.5px] sm:text-[10px] overflow-hidden shadow-[0_8px_20px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.1)] cursor-pointer transition-all ${
         SKILL_TONE_STYLE[tone]
       } ${dimmed && !onCooldown ? 'opacity-65' : 'opacity-100'}`}
     >

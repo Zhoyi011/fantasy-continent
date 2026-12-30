@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { ArrowLeftRight, CheckCircle2, Coins, Lock, ShieldCheck, Unlock, X } from 'lucide-react';
 import { MATERIAL_MAP, RARITY_META, SLOT_LABEL } from '../game/rules';
 import type {
@@ -87,11 +88,27 @@ export function TradeModal({
     onUpdateOffer({ gold: clamped });
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCancel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onCancel]);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4 safe-inset-pad">
+    <div
+      className="modal-backdrop bg-black/80 z-50"
+      role="dialog"
+      aria-modal="true"
+      aria-label="面对面安全交易"
+    >
       <div
         data-testid="trade-modal"
-        className="w-full max-w-5xl max-h-[92vh] flex flex-col bg-[#101824] border-2 border-amber-400/65 rounded-xl shadow-2xl overflow-hidden"
+        className="modal-shell max-w-5xl bg-[#101824] border-2 border-amber-400/65 rounded-xl shadow-2xl"
       >
         {/* Header */}
         <div className="px-4 py-3 sm:px-5 bg-gradient-to-r from-[#241b12] via-[#17202e] to-[#132231] border-b border-amber-400/30 flex items-center justify-between gap-3 shrink-0">
@@ -117,7 +134,7 @@ export function TradeModal({
         </div>
 
         {/* Two-column Exchange Body */}
-        <div className="flex-1 overflow-y-auto p-3 sm:p-4 grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="flex-1 min-h-0 overflow-y-auto game-scroll p-3 sm:p-4 grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {/* Left: My Offer */}
           <div className="rounded-xl bg-slate-950/75 border border-cyan-400/35 p-3 flex flex-col gap-3">
             <div className="flex items-center justify-between">
@@ -158,7 +175,7 @@ export function TradeModal({
               <div className="text-[11px] font-bold text-slate-300">
                 背包装备 ({myOffer.gear.length}/{inventoryPool.inventory.length})
               </div>
-              <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+              <div className="max-h-36 overflow-y-auto game-scroll space-y-1 pr-1">
                 {inventoryPool.inventory.length === 0 ? (
                   <div className="text-[11px] text-slate-500 py-2 text-center bg-black/25 rounded">
                     背包暂无可交易装备
@@ -196,7 +213,7 @@ export function TradeModal({
               <div className="text-[11px] font-bold text-slate-300">
                 技能秘籍 ({myOffer.skillBooks.length}/{inventoryPool.skillBooks.length})
               </div>
-              <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+              <div className="max-h-28 overflow-y-auto game-scroll space-y-1 pr-1">
                 {inventoryPool.skillBooks.length === 0 ? (
                   <div className="text-[11px] text-slate-500 py-2 text-center bg-black/25 rounded">
                     暂无技能书
@@ -232,7 +249,7 @@ export function TradeModal({
             {/* Materials */}
             <div className="space-y-1.5">
               <div className="text-[11px] font-bold text-slate-300">原料素材</div>
-              <div className="max-h-32 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
+              <div className="max-h-32 overflow-y-auto game-scroll grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
                 {ownedMaterials.length === 0 ? (
                   <div className="col-span-full text-[11px] text-slate-500 py-2 text-center bg-black/25 rounded">
                     暂无原料
@@ -300,7 +317,7 @@ export function TradeModal({
               </strong>
             </div>
 
-            <div className="flex-1 rounded-lg bg-black/30 border border-white/10 p-2.5 space-y-2.5 overflow-y-auto max-h-80">
+            <div className="flex-1 rounded-lg bg-black/30 border border-white/10 p-2.5 space-y-2.5 overflow-y-auto game-scroll max-h-80">
               <div>
                 <div className="text-[11px] font-bold text-slate-400 mb-1">
                   装备 ({peerOffer.gear.length})

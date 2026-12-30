@@ -102,24 +102,70 @@ export function QuestModal({
                     activeQuest.completed ? 'text-emerald-400' : 'text-amber-300'
                   }`}
                 >
-                  {activeQuest.progress} / {activeDef.target}
+                  {activeDef.altTarget
+                    ? `BOSS ${activeQuest.progress}/${activeDef.target} · 小怪 ${activeQuest.altProgress ?? 0}/${activeDef.altTarget}`
+                    : `${activeQuest.progress} / ${activeDef.target}`}
                 </span>
               </div>
               <p className="text-xs text-slate-300 mt-1">{activeDef.desc}</p>
-              <div className="mt-2.5 h-2 rounded-full bg-slate-900 overflow-hidden border border-white/10">
-                <div
-                  className={`h-full transition-all ${
-                    activeQuest.completed
-                      ? 'bg-emerald-400'
-                      : activeDef.isBreakthrough
-                      ? 'bg-pink-400'
-                      : 'bg-teal-400'
-                  }`}
-                  style={{
-                    width: `${Math.min(100, (activeQuest.progress / activeDef.target) * 100)}%`,
-                  }}
-                />
-              </div>
+              {activeDef.altTarget ? (
+                <div className="mt-2.5 space-y-2">
+                  <div>
+                    <div className="flex justify-between text-[11px] text-slate-300 mb-1 tabular-nums">
+                      <span>方式一：讨伐世界领主 BOSS（不含试炼塔）</span>
+                      <span className="font-bold text-amber-300">
+                        {activeQuest.progress} / {activeDef.target}
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-900 overflow-hidden border border-white/10">
+                      <div
+                        className={`h-full transition-all ${
+                          activeQuest.completed ? 'bg-emerald-400' : 'bg-pink-400'
+                        }`}
+                        style={{
+                          width: `${Math.min(100, (activeQuest.progress / activeDef.target) * 100)}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[11px] text-slate-300 mb-1 tabular-nums">
+                      <span>方式二：累计击杀野外小怪</span>
+                      <span className="font-bold text-cyan-300">
+                        {activeQuest.altProgress ?? 0} / {activeDef.altTarget}
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-900 overflow-hidden border border-white/10">
+                      <div
+                        className={`h-full transition-all ${
+                          activeQuest.completed ? 'bg-emerald-400' : 'bg-cyan-400'
+                        }`}
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            ((activeQuest.altProgress ?? 0) / activeDef.altTarget) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-2.5 h-2 rounded-full bg-slate-900 overflow-hidden border border-white/10">
+                  <div
+                    className={`h-full transition-all ${
+                      activeQuest.completed
+                        ? 'bg-emerald-400'
+                        : activeDef.isBreakthrough
+                        ? 'bg-pink-400'
+                        : 'bg-teal-400'
+                    }`}
+                    style={{
+                      width: `${Math.min(100, (activeQuest.progress / activeDef.target) * 100)}%`,
+                    }}
+                  />
+                </div>
+              )}
 
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-slate-300 tabular-nums">
@@ -190,8 +236,10 @@ export function QuestModal({
                   完成突破！
                 </button>
               ) : isBreakthroughActive ? (
-                <span className="px-3 py-1.5 rounded-lg bg-pink-950/70 border border-pink-400/40 text-pink-200 text-xs font-bold shrink-0">
-                  试炼中 ({activeQuest?.progress ?? 0}/{breakthroughDef.target})
+                <span className="px-3 py-1.5 rounded-lg bg-pink-950/70 border border-pink-400/40 text-pink-200 text-xs font-bold shrink-0 tabular-nums">
+                  {breakthroughDef.altTarget
+                    ? `试炼中 BOSS ${activeQuest?.progress ?? 0}/${breakthroughDef.target} · 小怪 ${activeQuest?.altProgress ?? 0}/${breakthroughDef.altTarget}`
+                    : `试炼中 (${activeQuest?.progress ?? 0}/${breakthroughDef.target})`}
                 </span>
               ) : atLevelCap ? (
                 <button

@@ -8,9 +8,18 @@ import {
   isValidSixDigitRoomCode,
   resolveMapAuthorityId,
   ROOM_PEER_PREFIX,
+  sanitizeRoomPlayerPayload,
   verifyRoomPassword,
   type RoomPlayerPayload,
 } from './peerRoom';
+import type { RemotePlayerEntity } from '../engine/entities';
+import {
+  shouldPauseWorldSimulation,
+  shouldTriggerRemoteSwing,
+  stepAngleTowards,
+  stepRemotePlayerState,
+  updateRemotePlayerFromPacket,
+} from '../engine/remoteInterpolation';
 
 test('room code generation & PeerJS ID formatting', () => {
   for (let i = 0; i < 40; i++) {
@@ -421,7 +430,7 @@ test('HostRoomRegistry relays world entity snapshots/hits/kills across room and 
   });
   assert.equal(memberQuestPacket.relayToParty?.type, 'party_quest_progress');
 
-  // 3. Breakthrough quest advances for Player 2 when Player 1 kills a boss
+  // 3. Breakthrough quest advances for Player 2 only when boss is killed in open worlds (not Trial Tower dungeon)
   const btDef = getBreakthroughQuestForTier(0, 'world1');
   assert.equal(btDef.type, 'kill_boss');
   const p2QuestBefore = {
@@ -431,14 +440,620 @@ test('HostRoomRegistry relays world entity snapshots/hits/kills across room and 
     isBreakthrough: true,
     targetTier: 1,
   };
+  const p2AfterDungeonRelay = advanceQuestProgress(
+    p2QuestBefore,
+    'kill_boss',
+    1,
+    0,
+    'world1',
+    { sourceWorldId: 'dungeon' }
+  );
+  assert.equal(p2AfterDungeonRelay?.progress, 0);
+  assert.equal(p2AfterDungeonRelay?.completed, false);
+
   const p2QuestAfter = advanceQuestProgress(
     p2QuestBefore,
     'kill_boss',
     1,
     0,
-    'world1'
+    'world1',
+    { sourceWorldId: 'world1' }
   );
   assert.equal(p2QuestAfter?.progress, btDef.target);
   assert.equal(p2QuestAfter?.completed, btDef.target <= 1);
 });
+
+test('remote player angle smoothing converges across +/-PI wraparound without diverging or shaking', () => {
+  // Previously angDiff(facing, target) inverted the delta sign and pushed facingAng away from target
+  let angle = Math.PI - 0.12;
+  const target = -Math.PI + 0.12; // shortest arc is +0.24 rad across +PI/-PI seam
+  for (let i = 0; i < 45; i++) {
+    angle = stepAngleTowards(angle, target, 1 - Math.exp(-16 * (1 / 60)));
+  }
+  const err = Math.abs(Math.atan2(Math.sin(angle - target), Math.cos(angle - target)));
+  assert.ok(err < 0.01, `expected angle to converge to target, err=${err}`);
+
+  // Also test standard quarter-turn convergence stays monotonic (never jumps to opposite side)
+  let cur = 0;
+  for (let i = 0; i < 15; i++) {
+    const next = stepAngleTowards(cur, Math.PI / 2, 0.22);
+    assert.ok(next >= cur && next <= Math.PI / 2 + 1e-6);
+    cur = next;
+  }
+});
+
+test('shouldTriggerRemoteSwing triggers strictly once per attack event and never loops continuously', () => {
+  const sanitized = sanitizeRoomPlayerPayload({ isAttacking: true, attackSeq: 7.9 }, 'p_1');
+  assert.equal(sanitized.attackSeq, 7);
+
+  // With monotonic attackSeq: first packet triggers, subsequent hold packets with same seq do NOT re-trigger
+  assert.equal(shouldTriggerRemoteSwing(undefined, 1, false, true), true);
+  assert.equal(shouldTriggerRemoteSwing(1, 1, true, true), false);
+  assert.equal(shouldTriggerRemoteSwing(1, 1, false, true), false);
+  assert.equal(shouldTriggerRemoteSwing(1, 2, false, true), true);
+
+  // Legacy fallback (no attackSeq): only rising edge false -> true triggers swing
+  assert.equal(shouldTriggerRemoteSwing(undefined, undefined, false, true), true);
+  assert.equal(shouldTriggerRemoteSwing(undefined, undefined, true, true), false);
+});
+
+test('remote player interpolation maintains smooth walking state between 80ms network ticks without twitching', () => {
+  const rp: RemotePlayerEntity = {
+    uid: 'p2',
+    name: '队友',
+    classId: 'knight',
+    level: 5,
+    worldId: 'world1',
+    x: 100,
+    y: 100,
+    targetX: 100,
+    targetY: 100,
+    targetVelX: 0,
+    targetVelY: 0,
+    lastNetAt: 1000,
+    moveGraceTimer: 0,
+    facingAng: 0,
+    targetFacingAng: 0,
+    hp: 100,
+    maxHp: 100,
+    hpRatio: 1,
+    isAttacking: false,
+    lastAttackSeq: 0,
+    wasAttacking: false,
+    moving: false,
+    walkPhase: 0,
+    swing: 0,
+    swingTotal: 0.24,
+    inParty: true,
+    isFriend: false,
+  };
+
+  let now = 1000;
+  const movingStates: boolean[] = [];
+  // Simulate 5 network ticks at 80ms intervals (~160px/s -> 12.8px per tick) with 60fps steps in between
+  for (let tick = 1; tick <= 5; tick++) {
+    now += 80;
+    updateRemotePlayerFromPacket(
+      rp,
+      {
+        x: 100 + tick * 12.8,
+        y: 100,
+        facingAng: 0,
+        hp: 100,
+        maxHp: 100,
+        isAttacking: false,
+        attackSeq: 0,
+        inParty: true,
+        name: '队友',
+        classId: 'knight',
+        level: 5,
+        worldId: 'world1',
+      },
+      now
+    );
+    for (let f = 0; f < 4; f++) {
+      stepRemotePlayerState(rp, 0.02, now + f * 20);
+      movingStates.push(rp.moving);
+    }
+  }
+  assert.ok(movingStates.every((m) => m === true), 'moving flag must stay steady while walking');
+  assert.ok(rp.x > 140 && rp.x < 185);
+
+  // Stop sending movement for 350ms -> player settles smoothly to idle without jitter
+  for (let f = 1; f <= 20; f++) {
+    now += 20;
+    if (f % 4 === 0) {
+      updateRemotePlayerFromPacket(
+        rp,
+        {
+          x: 164,
+          y: 100,
+          facingAng: 0,
+          hp: 100,
+          maxHp: 100,
+          isAttacking: false,
+          attackSeq: 0,
+          inParty: true,
+          name: '队友',
+          classId: 'knight',
+          level: 5,
+          worldId: 'world1',
+        },
+        now
+      );
+    }
+    stepRemotePlayerState(rp, 0.02, now);
+  }
+  assert.equal(rp.moving, false);
+  assert.ok(Math.abs(rp.x - 164) < 1.0);
+});
+
+test('HostRoomRegistry manages P2P trade invite, anti-fraud unlock, two-phase confirm execution & disconnect cancel', () => {
+  const host: RoomPlayerPayload = {
+    id: 'host_1',
+    name: '房主骑士',
+    classType: 'knight',
+    x: 2000,
+    y: 1200,
+    facingAng: 0,
+    hp: 200,
+    maxHp: 200,
+    isAttacking: false,
+  };
+  const registry = new HostRoomRegistry('998877', '', host);
+  registry.handlePacket('conn_g1', {
+    type: 'auth',
+    password: '',
+    player: { ...host, id: 'guest_1', name: '旅者小风', classType: 'ranger' },
+  });
+
+  // 1. Host requests trade with guest_1 -> invite sent directly to guest_1
+  const reqRes = registry.requestTradeForMember('host_1', 'guest_1');
+  const inviteMsg = reqRes.directMessages?.find((m) => m.packet.type === 'trade_invite');
+  assert.ok(inviteMsg);
+  if (inviteMsg.packet.type !== 'trade_invite') throw new Error('expected trade_invite');
+  const tradeId = inviteMsg.packet.tradeId;
+
+  // 2. Guest accepts -> both receive active trade_state
+  const acceptRes = registry.handlePacket('conn_g1', { type: 'trade_accept', tradeId });
+  assert.equal(acceptRes.directMessages?.length, 2);
+
+  // 3. Both update offers & lock
+  registry.handleTradeActionForMember('host_1', {
+    type: 'trade_update_offer',
+    tradeId,
+    offer: { gold: 150 },
+  });
+  registry.handleTradeActionForMember('host_1', { type: 'trade_toggle_lock', tradeId });
+  registry.handlePacket('conn_g1', { type: 'trade_toggle_lock', tradeId });
+
+  // 4. Guest modifies offer -> anti-fraud resets BOTH locks
+  const tamperRes = registry.handlePacket('conn_g1', {
+    type: 'trade_update_offer',
+    tradeId,
+    offer: { gold: 50 },
+  });
+  const hostStateAfterTamper = tamperRes.directMessages?.find((m) => m.memberId === 'host_1')?.packet;
+  assert.ok(hostStateAfterTamper && hostStateAfterTamper.type === 'trade_state');
+  assert.equal(hostStateAfterTamper.trade.offers['host_1'].locked, false);
+  assert.equal(hostStateAfterTamper.trade.offers['guest_1'].locked, false);
+
+  // 5. Re-lock both & confirm both -> trade_executed delivered to both parties
+  registry.handleTradeActionForMember('host_1', { type: 'trade_toggle_lock', tradeId });
+  registry.handlePacket('conn_g1', { type: 'trade_toggle_lock', tradeId });
+  registry.handleTradeActionForMember('host_1', { type: 'trade_confirm', tradeId });
+  const execRes = registry.handlePacket('conn_g1', { type: 'trade_confirm', tradeId });
+  const hostExec = execRes.directMessages?.find(
+    (m) => m.memberId === 'host_1' && m.packet.type === 'trade_executed'
+  )?.packet;
+  const guestExec = execRes.directMessages?.find(
+    (m) => m.memberId === 'guest_1' && m.packet.type === 'trade_executed'
+  )?.packet;
+  assert.ok(hostExec && hostExec.type === 'trade_executed');
+  assert.ok(guestExec && guestExec.type === 'trade_executed');
+  assert.equal(hostExec.give.gold, 150);
+  assert.equal(hostExec.receive.gold, 50);
+  assert.equal(guestExec.give.gold, 50);
+  assert.equal(guestExec.receive.gold, 150);
+
+  // 6. Disconnect mid-trade cancels active trade cleanly
+  const req2 = registry.requestTradeForMember('host_1', 'guest_1');
+  const inv2 = req2.directMessages?.find((m) => m.packet.type === 'trade_invite');
+  if (!inv2 || inv2.packet.type !== 'trade_invite') throw new Error('expected second invite');
+  registry.handlePacket('conn_g1', { type: 'trade_accept', tradeId: inv2.packet.tradeId });
+  const dcRes = registry.removeConnection('conn_g1');
+  const cancelMsg = dcRes.directMessages?.find((m) => m.memberId === 'host_1')?.packet;
+  assert.ok(cancelMsg && cancelMsg.type === 'trade_state');
+  assert.equal(cancelMsg.trade.status, 'cancelled');
+});
+
+test('shouldPauseWorldSimulation keeps online multiplayer world running while modals or pause menu are open', () => {
+  assert.equal(shouldPauseWorldSimulation('singleplayer', false), false);
+  assert.equal(shouldPauseWorldSimulation('singleplayer', true), true);
+  assert.equal(shouldPauseWorldSimulation('online', false), false);
+  assert.equal(shouldPauseWorldSimulation('online', true), false);
+});
+
+test('HostRoomRegistry relays player_vfx skill and basic attack packets with verified fromId and excludes sender', () => {
+  const host: RoomPlayerPayload = {
+    id: 'host_1',
+    name: '房主法师',
+    classType: 'mage',
+    worldId: 'world1',
+    x: 2000,
+    y: 1200,
+    facingAng: 0,
+    hp: 200,
+    maxHp: 200,
+    isAttacking: false,
+  };
+  const registry = new HostRoomRegistry('556677', '', host);
+  registry.handlePacket('conn_g1', {
+    type: 'auth',
+    password: '',
+    player: { ...host, id: 'guest_1', name: '队友1', classType: 'knight' },
+  });
+
+  const skillRelay = registry.handlePacket('conn_g1', {
+    type: 'player_vfx',
+    fromId: 'spoofed_id',
+    mapKey: 'world1',
+    seq: 1,
+    attackSeq: 1,
+    x: 2040,
+    y: 1220,
+    ang: 0.75,
+    vfx: {
+      kind: 'skill',
+      pattern: 'spin_aoe',
+      classId: 'knight',
+      archetype: 'tank',
+      color: '#38bdf8',
+      radius: 150,
+      swingTotal: 0.42,
+    },
+  });
+
+  assert.equal(skillRelay.relayExcludeConnKey, 'conn_g1');
+  assert.ok(skillRelay.relayToRoom && skillRelay.relayToRoom.type === 'player_vfx');
+  assert.equal(skillRelay.relayToRoom.fromId, 'guest_1');
+  assert.equal(skillRelay.relayToRoom.vfx.kind, 'skill');
+  if (skillRelay.relayToRoom.vfx.kind !== 'skill') throw new Error('expected skill vfx');
+  assert.equal(skillRelay.relayToRoom.vfx.pattern, 'spin_aoe');
+});
+
+test('consecutive basic attacks re-trigger remote weapon swing every attack and stay still when idle', () => {
+  const rp: RemotePlayerEntity = {
+    uid: 'p2',
+    name: '连击剑士',
+    classId: 'knight',
+    level: 10,
+    worldId: 'world1',
+    x: 500,
+    y: 500,
+    targetX: 500,
+    targetY: 500,
+    targetVelX: 0,
+    targetVelY: 0,
+    lastNetAt: 1000,
+    moveGraceTimer: 0,
+    facingAng: 0,
+    targetFacingAng: 0,
+    hp: 200,
+    maxHp: 200,
+    hpRatio: 1,
+    isAttacking: false,
+    lastAttackSeq: 0,
+    wasAttacking: false,
+    moving: false,
+    walkPhase: 0,
+    swing: 0,
+    swingTotal: 0.24,
+    inParty: true,
+    isFriend: false,
+  };
+
+  let now = 1000;
+  for (let seq = 1; seq <= 4; seq++) {
+    now += 280;
+    rp.swing = 0; // previous swing finished before next attack
+    updateRemotePlayerFromPacket(
+      rp,
+      {
+        x: 500,
+        y: 500,
+        facingAng: 0.3 * seq,
+        hp: 200,
+        maxHp: 200,
+        isAttacking: true,
+        attackSeq: seq,
+        inParty: true,
+        name: '连击剑士',
+        classId: 'knight',
+        level: 10,
+        worldId: 'world1',
+      },
+      now
+    );
+    assert.ok(rp.swing > 0.2, `attack #${seq} should trigger swing animation`);
+    assert.equal(rp.lastAttackSeq, seq);
+  }
+
+  // Simulate standing idle while remaining packets keep last attackSeq = 4
+  for (let f = 0; f < 20; f++) {
+    stepRemotePlayerState(rp, 0.02, now + f * 20);
+  }
+  assert.equal(rp.swing, 0);
+  updateRemotePlayerFromPacket(
+    rp,
+    {
+      x: 500,
+      y: 500,
+      facingAng: 1.2,
+      hp: 200,
+      maxHp: 200,
+      isAttacking: false,
+      attackSeq: 4,
+      inParty: true,
+      name: '连击剑士',
+      classId: 'knight',
+      level: 10,
+      worldId: 'world1',
+    },
+    now + 500
+  );
+  assert.equal(rp.swing, 0, 'weapon must not re-swing when idle with unchanged attackSeq');
+});
+
+test('delayed room_members snapshot never regresses lastAttackSeq, comboStep, or swingDir', () => {
+  const rp: RemotePlayerEntity = {
+    uid: 'p3',
+    name: '狂战连击',
+    classId: 'berserker',
+    level: 15,
+    worldId: 'world1',
+    x: 800,
+    y: 900,
+    targetX: 800,
+    targetY: 900,
+    targetVelX: 0,
+    targetVelY: 0,
+    lastNetAt: 1000,
+    moveGraceTimer: 0,
+    facingAng: 0,
+    targetFacingAng: 0,
+    hp: 300,
+    maxHp: 300,
+    hpRatio: 1,
+    shieldHp: 0,
+    shieldTimer: 0,
+    isAttacking: true,
+    lastAttackSeq: 5,
+    wasAttacking: true,
+    comboStep: 2,
+    swingDir: -1,
+    swingKind: 'basic',
+    moving: false,
+    walkPhase: 0,
+    swing: 0.18,
+    swingTotal: 0.24,
+    cloak: 1,
+    dashTime: 0,
+    hurtFlash: 0,
+    invuln: 0,
+    inParty: true,
+    isFriend: false,
+  };
+
+  // Delayed throttled snapshot arrives with older attackSeq = 2 & stale comboStep = 0, swingDir = 1
+  updateRemotePlayerFromPacket(
+    rp,
+    {
+      x: 804,
+      y: 902,
+      facingAng: 0.2,
+      hp: 300,
+      maxHp: 300,
+      shieldHp: 60,
+      isAttacking: true,
+      attackSeq: 2,
+      comboStep: 0,
+      swingDir: 1,
+      inParty: true,
+      name: '狂战连击',
+      classId: 'berserker',
+      level: 15,
+      worldId: 'world1',
+    },
+    1120
+  );
+
+  assert.equal(rp.lastAttackSeq, 5, 'older snapshot must not regress lastAttackSeq');
+  assert.equal(rp.comboStep, 2, 'older snapshot must not overwrite newer comboStep');
+  assert.equal(rp.swingDir, -1, 'older snapshot must not overwrite newer swingDir');
+  assert.equal(rp.shieldHp, 60, 'shieldHp should still sync cleanly');
+});
+
+test('sanitizeRoomPlayerPayload preserves comboStep, swingDir, and shieldHp safely', () => {
+  const sanitized = sanitizeRoomPlayerPayload(
+    {
+      id: 'p_sync',
+      name: '圣盾守护',
+      classType: 'knight',
+      x: 400,
+      y: 500,
+      facingAng: 0.5,
+      hp: 180,
+      maxHp: 220,
+      shieldHp: 95,
+      isAttacking: true,
+      attackSeq: 7,
+      comboStep: 2,
+      swingDir: -1,
+    },
+    'fallback_1'
+  );
+
+  assert.equal(sanitized.shieldHp, 95);
+  assert.equal(sanitized.comboStep, 2);
+  assert.equal(sanitized.swingDir, -1);
+
+  const clamped = sanitizeRoomPlayerPayload(
+    {
+      id: 'p_clamp',
+      name: '异常值',
+      classType: 'knight',
+      x: 400,
+      y: 500,
+      facingAng: 0,
+      hp: 100,
+      maxHp: 100,
+      shieldHp: -40,
+      isAttacking: false,
+      comboStep: 5,
+      swingDir: 0 as unknown as 1 | -1,
+    },
+    'fallback_2'
+  );
+
+  assert.equal(clamped.shieldHp, undefined);
+  assert.equal(clamped.comboStep, 2);
+  assert.equal(clamped.swingDir, undefined);
+});
+
+test('HostRoomRegistry relays entity_damage across teammates and verifies entity_hit fromId', () => {
+  const host: RoomPlayerPayload = {
+    id: 'host_1',
+    name: '房主',
+    classType: 'knight',
+    worldId: 'world1',
+    x: 1000,
+    y: 1000,
+    facingAng: 0,
+    hp: 200,
+    maxHp: 200,
+    isAttacking: false,
+  };
+  const registry = new HostRoomRegistry('334455', '', host);
+  registry.handlePacket('conn_g1', {
+    type: 'auth',
+    password: '',
+    player: { ...host, id: 'guest_1', name: '射手队友', classType: 'ranger' },
+  });
+
+  const hitRes = registry.handlePacket('conn_g1', {
+    type: 'entity_hit',
+    mapKey: 'world1',
+    targetKind: 'mob',
+    targetId: 'm_42',
+    dmg: 85,
+    crit: true,
+    fromX: 980,
+    fromY: 1000,
+    knockPower: 160,
+    fromId: 'forged_id',
+    fromName: '射手队友',
+  });
+
+  assert.equal(hitRes.relayExcludeConnKey, 'conn_g1');
+  assert.ok(hitRes.relayToRoom && hitRes.relayToRoom.type === 'entity_hit');
+  if (hitRes.relayToRoom.type !== 'entity_hit') throw new Error('expected entity_hit');
+  assert.equal(hitRes.relayToRoom.fromId, 'guest_1', 'entity_hit fromId must match authenticated sender');
+
+  const dmgRelay = registry.handlePacket('conn_g1', {
+    type: 'entity_damage',
+    eventId: 'ed_1',
+    mapKey: 'world1',
+    targetKind: 'boss',
+    targetId: 'b_1',
+    attackerId: 'guest_1',
+    attackerName: '射手队友',
+    dmg: 240,
+    crit: true,
+    shieldBroke: true,
+    shieldRemaining: 0,
+    x: 1060,
+    y: 1020,
+    fromX: 1000,
+    fromY: 1000,
+  });
+
+  assert.equal(dmgRelay.relayExcludeConnKey, 'conn_g1');
+  assert.ok(dmgRelay.relayToRoom && dmgRelay.relayToRoom.type === 'entity_damage');
+  if (dmgRelay.relayToRoom.type !== 'entity_damage') throw new Error('expected entity_damage');
+  assert.equal(dmgRelay.relayToRoom.dmg, 240);
+  assert.equal(dmgRelay.relayToRoom.shieldBroke, true);
+});
+
+test('remote player hurtFlash, dashTime interpolation, and shieldTimer decay properly', () => {
+  const rp: RemotePlayerEntity = {
+    uid: 'p4',
+    name: '圣殿骑士',
+    classId: 'knight',
+    level: 20,
+    worldId: 'world1',
+    x: 100,
+    y: 100,
+    targetX: 100,
+    targetY: 100,
+    targetVelX: 0,
+    targetVelY: 0,
+    lastNetAt: 1000,
+    moveGraceTimer: 0,
+    facingAng: 0,
+    targetFacingAng: 0,
+    hp: 300,
+    maxHp: 300,
+    hpRatio: 1,
+    shieldHp: 120,
+    shieldTimer: 0.5,
+    isAttacking: false,
+    wasAttacking: false,
+    moving: false,
+    walkPhase: 0,
+    swing: 0,
+    swingTotal: 0.24,
+    cloak: 1,
+    dashTime: 0.18,
+    hurtFlash: 0,
+    invuln: 0.28,
+    inParty: true,
+    isFriend: false,
+  };
+
+  updateRemotePlayerFromPacket(
+    rp,
+    {
+      x: 240,
+      y: 100,
+      facingAng: 0,
+      hp: 250,
+      maxHp: 300,
+      isAttacking: false,
+      inParty: true,
+      name: '圣殿骑士',
+      classId: 'knight',
+      level: 20,
+      worldId: 'world1',
+    },
+    1100
+  );
+
+  assert.ok((rp.hurtFlash ?? 0) > 0.15, 'HP drop should trigger hurtFlash');
+
+  stepRemotePlayerState(rp, 0.05, 1150);
+  assert.ok(rp.x > 180, 'dashTime should accelerate remote dash interpolation toward targetX');
+
+  for (let i = 0; i < 30; i++) {
+    stepRemotePlayerState(rp, 0.03, 1180 + i * 30);
+  }
+  assert.equal(rp.dashTime, 0);
+  assert.equal(rp.hurtFlash, 0);
+  assert.equal(rp.cloak, 0);
+  assert.equal(rp.shieldTimer, 0);
+  assert.equal(rp.shieldHp, 0);
+});
+
+
+
 

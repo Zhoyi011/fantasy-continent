@@ -227,6 +227,7 @@ export interface SkillMeta {
   color?: string;
   forceCrit?: boolean;
   dashDist?: number;
+  castDistance?: number;
 }
 
 export interface ArchetypeDef {
@@ -287,6 +288,8 @@ export interface QuestDef {
   title: string;
   desc: string;
   target: number;
+  altType?: QuestType;
+  altTarget?: number;
   rewardGold: number;
   rewardExp: number;
   isBreakthrough?: boolean;
@@ -297,6 +300,7 @@ export interface QuestDef {
 export interface ActiveQuestState {
   questId: string;
   progress: number;
+  altProgress?: number;
   completed: boolean;
   isBreakthrough?: boolean;
   targetTier?: number;
@@ -304,15 +308,40 @@ export interface ActiveQuestState {
 
 export type DayPhase = '黎明' | '白天' | '黄昏' | '夜晚';
 
+export type SunStageLabel = '清晨' | '上午' | '正午' | '下午' | '傍晚' | '夜晚';
+
+export interface SunLightingState {
+  cycleProgress: number; // 0..1
+  stageLabel: SunStageLabel;
+  elevation: number; // 0 (horizon/night) .. 1 (solar zenith)
+  azimuthAngle: number; // radians
+  sunDirX: number; // unit screen-plane light vector X (from sun toward scene)
+  sunDirY: number; // unit screen-plane light vector Y
+  shadowDirX: number; // unit ground shadow cast direction X
+  shadowDirY: number; // unit ground shadow cast direction Y
+  shadowLengthMult: number; // 0.55 (noon) .. 1.95 (dawn/dusk)
+  shadowAlpha: number; // 0.14 .. 0.42 before weather attenuation
+  directLightStrength: number; // 0 .. 1
+  moonStrength: number; // 0 .. 1 at night
+  warmth: number; // 0 .. 1 golden-hour warmth
+  sunbeamStrength: number; // 0 .. 1 oblique beam intensity
+  sunScreenX: number; // normalized 0..1 screen origin X
+  sunScreenY: number; // normalized 0..1 screen origin Y
+  sunColorRgb: [number, number, number];
+  ambientTintRgb: [number, number, number];
+  shadowTintRgb: [number, number, number];
+}
+
 export interface TimeOfDayInfo {
   phase: DayPhase;
+  stageLabel?: SunStageLabel;
   cycleProgress: number; // 0..1
   darkness: number; // 0 (bright noon) .. 0.78 (deep night)
   tintColor: string;
   clockText: string;
 }
 
-export type WeatherKind = 'clear' | 'drizzle' | 'thunderstorm' | 'fog' | 'snow';
+export type WeatherKind = 'clear' | 'breeze' | 'drizzle' | 'thunderstorm' | 'fog' | 'snow';
 
 export interface WeatherInfo {
   kind: WeatherKind;
@@ -323,6 +352,26 @@ export interface WeatherInfo {
   fireDmgMult: number;
   overlayTint: string;
   effectSummary: string;
+}
+
+export interface WeatherSystemState {
+  currentKind: WeatherKind;
+  targetKind: WeatherKind;
+  transitionProgress: number; // 0..1 (1 = settled on targetKind)
+  transitionDuration: number; // seconds
+}
+
+export interface EffectiveWeatherVisuals {
+  weights: Record<WeatherKind, number>;
+  sunAttenuation: number; // multiplier on direct sun & volumetric beams
+  shadowAttenuation: number; // multiplier on directional shadow contrast
+  contrastScale: number; // 0.82 .. 1.04
+  fogHaze: number; // 0 .. 0.55 atmospheric fog veil
+  wetness: number; // 0 .. 1 specular/ripple sheen boost
+  windX: number; // world px/s lateral wind velocity
+  windY: number; // world px/s vertical wind bias
+  overlayRgb: [number, number, number];
+  overlayAlpha: number;
 }
 
 export type EliteAffixId = 'frozen' | 'swift' | 'splitter' | 'vampiric';
@@ -442,11 +491,82 @@ export interface AchievementDef {
   };
 }
 
+export type TargetPriority =
+  | 'nearest'
+  | 'boss_first'
+  | 'lowest_hp_pct'
+  | 'lowest_hp'
+  | 'elite_first';
+
+export type KeybindingAction =
+  | 'attack'
+  | 'skill1'
+  | 'skill2'
+  | 'skill3'
+  | 'skill4'
+  | 'dash'
+  | 'potion'
+  | 'interact'
+  | 'inventory'
+  | 'worldMap'
+  | 'dungeon'
+  | 'social'
+  | 'mute';
+
+export type KeybindingsConfig = Record<KeybindingAction, string>;
+
+export type GraphicsPresetId = 'low' | 'medium' | 'high_mid' | 'high' | 'ultra' | 'custom';
+
+export type BuiltInGraphicsPresetId = Exclude<GraphicsPresetId, 'custom'>;
+
+export type EffectQualityLevel = 'off' | 'low' | 'medium' | 'high' | 'ultra';
+
+export type ShadowQualityLevel = 'off' | 'blob' | 'directional' | 'soft_long';
+
+export type LightingQualityLevel = 'off' | 'basic' | 'enhanced' | 'high' | 'cinematic';
+
+export interface GraphicsDetailsConfig {
+  particleQuality: EffectQualityLevel;
+  weatherQuality: EffectQualityLevel;
+  shadowQuality: ShadowQualityLevel;
+  lightingQuality: LightingQualityLevel;
+}
+
+export interface RenderQualityBudget extends GraphicsDetailsConfig {
+  preset: GraphicsPresetId;
+  particleScale: number;
+  ambientParticleCap: number;
+  weatherParticleScale: number;
+  dynamicShadows: boolean;
+  softShadows: boolean;
+  shadowLengthScale: number;
+  waterSpecular: boolean;
+  volumetricSunbeams: number; // 0 .. 1
+  bloomStrength: number; // 0 .. 0.42
+  colorGradingStrength: number; // 0 .. 1
+  dofStrength: number; // 0 .. 1
+  vignetteStrength: number; // 0 .. 0.65
+  sunShaftStrength: number; // 0 .. 1
+  rimLightStrength: number; // 0 .. 1
+  useWebGlPost: boolean;
+}
+
 export interface GameSettings {
   muted: boolean;
   bgmEnabled: boolean;
   sfxVolume: number; // 0..1
   bgmVolume: number; // 0..1
+  targetPriority: TargetPriority;
+  autoAimEnabled: boolean;
+  screenShake: boolean;
+  showDamageNumbers: boolean;
+  graphicsPreset: GraphicsPresetId;
+  particleQuality: EffectQualityLevel;
+  weatherQuality: EffectQualityLevel;
+  shadowQuality: ShadowQualityLevel;
+  lightingQuality: LightingQualityLevel;
+  showFps: boolean;
+  keybindings: KeybindingsConfig;
 }
 
 export interface SaveSlotPlayerData {
@@ -461,6 +581,26 @@ export interface SaveSlotPlayerData {
   baseSpeed: number;
   baseCrit: number;
 }
+
+export type SingleplayerCheckInWorldId = 'world1' | 'world2' | 'grand_city';
+
+export type DailyCheckInRewardKind =
+  | 'gold'
+  | 'potion'
+  | 'soulstone'
+  | 'material'
+  | 'skillbook'
+  | 'gear';
+
+export interface DailyCheckInRecord {
+  lastClaimedAt: number;
+  streakCount: number;
+  lastRewardKind?: DailyCheckInRewardKind;
+  lastRewardAmount?: number;
+  lastRewardLabel?: string;
+}
+
+export type DailyCheckInMap = Partial<Record<SingleplayerCheckInWorldId, DailyCheckInRecord>>;
 
 export interface SaveSlotData {
   slotId: SaveSlotId;
@@ -486,6 +626,7 @@ export interface SaveSlotData {
   skillBooks?: SkillBookItem[];
   highestDungeonFloor?: number;
   fogExplored?: Partial<Record<'world1' | 'world2' | 'grand_city', string>>;
+  dailyCheckInsBackup?: DailyCheckInMap;
   activeQuest: ActiveQuestState | null;
   completedQuestCount: number;
   time: number;
@@ -501,6 +642,7 @@ export interface AccountData {
   talents: TalentLevels;
   bestiary: Record<string, number>;
   unlockedAchievements: string[];
+  dailyCheckIns?: DailyCheckInMap;
   slots: Record<SaveSlotId, SaveSlotData | null>;
   settings: GameSettings;
 }
@@ -702,6 +844,13 @@ export interface HudSnapshot {
   nearInteract: InteractTargetKind | null;
   nearSignpost: SignpostSummary | null;
   muted: boolean;
+  targetPriority: TargetPriority;
+  autoAimEnabled: boolean;
+  showFps: boolean;
+  fps: number | null;
+  frameMs: number | null;
+  graphicsPreset: GraphicsPresetId;
+  keybindings: KeybindingsConfig;
   shopOpen: boolean;
   questOpen: boolean;
   inventoryOpen: boolean;
@@ -714,6 +863,9 @@ export interface HudSnapshot {
   worldMapOpen: boolean;
   dungeonOpen: boolean;
   socialOpen: boolean;
+  checkInOpen: boolean;
+  dailyCheckIns: DailyCheckInMap;
+  canClaimDailyCheckIn: boolean;
   shopPrices: Record<string, number>;
   armorStock: GearItem[];
   equipped: EquippedGear;

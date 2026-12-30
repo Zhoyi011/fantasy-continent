@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BookOpen,
   Cloud,
@@ -17,8 +17,8 @@ import {
 import { getAccountLevel } from '../game/rules';
 import type { AccountData, AuthUserInfo, PlayMode, SyncStatus } from '../game/types';
 import { getAppVersion } from '../services/platform';
+import { InstallRecommendBanner } from './InstallRecommendBanner';
 import { MCButton } from './MCButton';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface MainMenuProps {
   account: AccountData;
@@ -67,18 +67,31 @@ export function MainMenu({
       : Boolean(account.slots.slot1 || account.slots.slot2 || account.slots.slot3);
   const accountLv = getAccountLevel(account);
   const appVersion = getAppVersion();
+  const [installGuideOpen, setInstallGuideOpen] = useState(false);
 
   useEffect(() => {
-    if (subModalOpen) return;
+    if (subModalOpen || installGuideOpen) return;
+    const isInteractiveFocus = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (el.isContentEditable) return true;
+      return Boolean(
+        el.closest(
+          'button, a[href], input, select, textarea, summary, [role="button"], [role="menuitem"], [role="tab"], [tabindex]:not([tabindex="-1"])'
+        )
+      );
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        onOpenSaveSlots();
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (isInteractiveFocus(e.target) || isInteractiveFocus(document.activeElement)) {
+        return;
       }
+      e.preventDefault();
+      onOpenSaveSlots();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [subModalOpen, onOpenSaveSlots]);
+  }, [subModalOpen, installGuideOpen, onOpenSaveSlots]);
 
   return (
     <div className="fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-7 safe-inset-pad landscape-menu-shell bg-[radial-gradient(circle_at_center,rgba(7,11,18,0.42)_0%,rgba(6,9,15,0.82)_100%)] overflow-y-auto game-scroll">
@@ -102,8 +115,6 @@ export function MainMenu({
             <History className="w-3.5 h-3.5 text-amber-300 shrink-0" />
             <span>v{appVersion}</span>
           </button>
-
-          <PWAInstallButton compact />
 
           {playMode === 'online' && (
             <span className="hidden md:inline-block px-2 py-0.5 rounded bg-cyan-950/90 border border-cyan-400/45 text-cyan-200 text-xs font-bold">
@@ -293,6 +304,11 @@ export function MainMenu({
             游戏设置
           </MCButton>
         </div>
+
+        <InstallRecommendBanner
+          onOpenDownload={onOpenDownload}
+          onGuideOpenChange={setInstallGuideOpen}
+        />
       </main>
 
       {/* Bottom Row: Single-Line Controls Hint */}

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   KeyRound,
   Loader2,
@@ -48,6 +48,17 @@ export function RoomLobbyModal({
   const savedClassDef = existingSlot
     ? CLASS_DEFS[existingSlot.classId] ?? CLASS_DEFS.novice
     : null;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
 
   const validateNickname = (): string | null => {
     const cleaned = sanitizePlayerDisplayName(playerName, '');

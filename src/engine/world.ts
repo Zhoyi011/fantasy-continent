@@ -122,47 +122,88 @@ function buildSpritesForPalette(worldId: WorldId): WorldSpriteSet {
   const isCity = worldId === 'grand_city';
   const isDungeon = worldId === 'dungeon';
 
-  // 草地 / 焦土 / 王城草坪 / 地下城地砖
+  // 草地 / 焦土 / 王城草坪 / 地下城玄石地砖
   for (let v = 0; v < V; v++) {
     const c = mkCanvas(TILE, TILE);
     const g = c.getContext('2d')!;
     const hh = v / V;
-    const grd = g.createLinearGradient(0, 0, 0, TILE);
+    const grd = g.createLinearGradient(0, 0, TILE * 0.4, TILE);
     if (isDungeon) {
-      grd.addColorStop(0, `hsl(${234 + hh * 10},${22 + hh * 6}%,${15 + hh * 5}%)`);
-      grd.addColorStop(1, `hsl(${238 + hh * 10},${20 + hh * 6}%,${11 + hh * 4}%)`);
+      grd.addColorStop(0, `hsl(${234 + hh * 8},${22 + hh * 5}%,${15.5 + hh * 4.5}%)`);
+      grd.addColorStop(1, `hsl(${240 + hh * 8},${20 + hh * 5}%,${11.5 + hh * 3.5}%)`);
     } else if (isCity) {
-      grd.addColorStop(0, `hsl(${114 + hh * 12},${34 + hh * 8}%,${29 + hh * 7}%)`);
-      grd.addColorStop(1, `hsl(${118 + hh * 12},${30 + hh * 8}%,${23 + hh * 6}%)`);
+      grd.addColorStop(0, `hsl(${114 + hh * 10},${35 + hh * 7}%,${29.5 + hh * 6}%)`);
+      grd.addColorStop(1, `hsl(${119 + hh * 10},${31 + hh * 7}%,${23.5 + hh * 5.5}%)`);
     } else if (!isW2) {
-      grd.addColorStop(0, `hsl(${100 + hh * 16},${30 + hh * 8}%,${27 + hh * 7}%)`);
-      grd.addColorStop(1, `hsl(${104 + hh * 16},${28 + hh * 8}%,${21 + hh * 7}%)`);
+      grd.addColorStop(0, `hsl(${101 + hh * 14},${32 + hh * 7}%,${27.5 + hh * 6.5}%)`);
+      grd.addColorStop(1, `hsl(${106 + hh * 14},${29 + hh * 7}%,${21.5 + hh * 6}%)`);
     } else {
-      grd.addColorStop(0, `hsl(${342 + hh * 14},${26 + hh * 10}%,${18 + hh * 6}%)`);
-      grd.addColorStop(1, `hsl(${346 + hh * 14},${24 + hh * 8}%,${13 + hh * 5}%)`);
+      grd.addColorStop(0, `hsl(${342 + hh * 12},${26 + hh * 8}%,${18 + hh * 5.5}%)`);
+      grd.addColorStop(1, `hsl(${347 + hh * 12},${24 + hh * 7}%,${13 + hh * 4.5}%)`);
     }
     g.fillStyle = grd;
     g.fillRect(0, 0, TILE, TILE);
+
     if (isDungeon) {
-      g.strokeStyle = 'rgba(129,140,248,0.14)';
+      // 试炼殿堂刻纹石砖（交错砖缝与斜角高光）
+      g.strokeStyle = 'rgba(15, 23, 42, 0.55)';
       g.lineWidth = 1;
-      g.strokeRect(1, 1, TILE - 2, TILE - 2);
-    } else {
-      for (let i = 0; i < 5; i++) {
-        const x = (hash2(v, i, 11) * TILE) | 0;
-        const y = (hash2(v, i, 22) * TILE) | 0;
-        g.fillStyle = !isW2
-          ? `hsla(${106 + hh * 22},48%,${35 + hh * 12}%,.5)`
-          : `hsla(${14 + hh * 22},68%,${42 + hh * 12}%,.36)`;
-        g.fillRect(x, y, 2, 4);
-        g.fillRect(x + 3, y - 2, 2, 6);
+      g.beginPath();
+      g.moveTo(0, 16);
+      g.lineTo(TILE, 16);
+      g.moveTo(16, 0);
+      g.lineTo(16, 16);
+      g.moveTo(8, 16);
+      g.lineTo(8, TILE);
+      g.stroke();
+      g.strokeStyle = 'rgba(129, 140, 248, 0.16)';
+      g.beginPath();
+      g.moveTo(1, 1);
+      g.lineTo(15, 1);
+      g.moveTo(17, 1);
+      g.lineTo(31, 1);
+      g.stroke();
+      if (v % 2 === 0) {
+        g.fillStyle = 'rgba(167, 139, 250, 0.22)';
+        g.fillRect(22, 22, 3, 3);
       }
-    }
-    g.fillStyle = 'rgba(0,0,0,.08)';
-    for (let i = 0; i < 3; i++) {
-      const x = (hash2(v, i, 33) * TILE) | 0;
-      const y = (hash2(v, i, 44) * TILE) | 0;
-      g.fillRect(x, y, 3, 2);
+    } else {
+      // 柔和苔藓斑块
+      for (let i = 0; i < 3; i++) {
+        const mx = hash2(v, i, 31) * (TILE - 8) + 4;
+        const my = hash2(v, i, 41) * (TILE - 8) + 4;
+        const mr = 4 + hash2(v, i, 51) * 5;
+        g.fillStyle = !isW2
+          ? `hsla(${108 + hh * 18}, 36%, ${20 + hh * 7}%, 0.28)`
+          : `hsla(${350 + hh * 12}, 30%, ${11 + hh * 5}%, 0.34)`;
+        g.beginPath();
+        g.ellipse(mx, my, mr, mr * 0.72, hh, 0, TAU);
+        g.fill();
+      }
+      // 成簇叶片 / 焦灰余烬枝条
+      for (let i = 0; i < 6; i++) {
+        const x = 3 + hash2(v, i, 11) * (TILE - 6);
+        const y = 5 + hash2(v, i, 22) * (TILE - 7);
+        g.strokeStyle = !isW2
+          ? `hsla(${104 + hh * 22}, 52%, ${38 + hh * 14}%, 0.62)`
+          : `hsla(${16 + hh * 20}, 70%, ${44 + hh * 12}%, 0.38)`;
+        g.lineWidth = 1.15;
+        g.beginPath();
+        g.moveTo(x, y + 2);
+        g.quadraticCurveTo(x - 1.4, y - 2, x - 2.2, y - 3.6);
+        g.moveTo(x, y + 2);
+        g.quadraticCurveTo(x + 1.4, y - 2.4, x + 2.1, y - 3.8);
+        g.stroke();
+      }
+      // 零星野花 / 王城金花 / 深渊火星点缀
+      if (v === 1 || v === 3) {
+        const fx = 6 + hash2(v, 7, 17) * (TILE - 12);
+        const fy = 6 + hash2(v, 9, 27) * (TILE - 12);
+        g.fillStyle = isW2 ? '#fb923c' : isCity ? '#fef08a' : v === 1 ? '#fde68a' : '#f9a8d4';
+        g.beginPath();
+        g.arc(fx, fy, 1.35, 0, TAU);
+        g.fill();
+      }
     }
     SPR_GRASS.push(c);
   }
@@ -172,28 +213,33 @@ function buildSpritesForPalette(worldId: WorldId): WorldSpriteSet {
     const c = mkCanvas(TILE, TILE);
     const g = c.getContext('2d')!;
     const hh = v / V;
-    const grd = g.createLinearGradient(0, 0, 0, TILE);
+    const grd = g.createLinearGradient(0, 0, TILE, TILE);
     if (isDungeon) {
-      grd.addColorStop(0, `hsl(${265 + hh * 12},45%,${19 + hh * 6}%)`);
-      grd.addColorStop(1, `hsl(${272 + hh * 12},40%,${13 + hh * 5}%)`);
+      grd.addColorStop(0, `hsl(${264 + hh * 10},48%,${19 + hh * 5}%)`);
+      grd.addColorStop(1, `hsl(${274 + hh * 10},42%,${13 + hh * 4}%)`);
     } else if (isCity) {
-      grd.addColorStop(0, `hsl(${194 + hh * 8},56%,${27 + hh * 7}%)`);
-      grd.addColorStop(1, `hsl(${198 + hh * 8},52%,${21 + hh * 6}%)`);
+      grd.addColorStop(0, `hsl(${194 + hh * 8},58%,${28 + hh * 6}%)`);
+      grd.addColorStop(1, `hsl(${199 + hh * 8},54%,${21 + hh * 5}%)`);
     } else if (!isW2) {
-      grd.addColorStop(0, `hsl(${204 + hh * 10},48%,${22 + hh * 6}%)`);
-      grd.addColorStop(1, `hsl(${208 + hh * 10},44%,${17 + hh * 6}%)`);
+      grd.addColorStop(0, `hsl(${203 + hh * 9},50%,${23 + hh * 5}%)`);
+      grd.addColorStop(1, `hsl(${209 + hh * 9},46%,${17 + hh * 5}%)`);
     } else {
-      grd.addColorStop(0, `hsl(${276 + hh * 14},48%,${22 + hh * 7}%)`);
-      grd.addColorStop(1, `hsl(${284 + hh * 14},44%,${15 + hh * 6}%)`);
+      grd.addColorStop(0, `hsl(${276 + hh * 12},50%,${22 + hh * 6}%)`);
+      grd.addColorStop(1, `hsl(${284 + hh * 12},45%,${15 + hh * 5}%)`);
     }
     g.fillStyle = grd;
     g.fillRect(0, 0, TILE, TILE);
-    g.strokeStyle = isW2 || isDungeon ? 'rgba(232,121,249,.24)' : 'rgba(150,210,255,.22)';
-    g.lineWidth = 1.4;
-    const yy = 6 + hh * 14;
+    g.strokeStyle = isW2 || isDungeon ? 'rgba(232,121,249,.28)' : 'rgba(186,230,253,.26)';
+    g.lineWidth = 1.3;
+    const yy = 7 + hh * 14;
     g.beginPath();
-    g.moveTo(4, yy);
-    g.quadraticCurveTo(16, yy - 3, 28, yy);
+    g.moveTo(3, yy);
+    g.quadraticCurveTo(15, yy - 3.5, 28, yy);
+    g.stroke();
+    g.strokeStyle = isW2 || isDungeon ? 'rgba(244,114,182,.16)' : 'rgba(255,255,255,.16)';
+    g.beginPath();
+    g.moveTo(7, (yy + 11) % 28 + 2);
+    g.quadraticCurveTo(16, (yy + 11) % 28, 25, (yy + 11) % 28 + 2);
     g.stroke();
     SPR_WATER.push(c);
   }
@@ -204,30 +250,60 @@ function buildSpritesForPalette(worldId: WorldId): WorldSpriteSet {
     const g = c.getContext('2d')!;
     const hh = v / V;
     if (isDungeon) {
-      g.fillStyle = `hsl(${245 + hh * 8},18%,${24 + hh * 6}%)`;
+      g.fillStyle = `hsl(${245 + hh * 6},18%,${24 + hh * 5}%)`;
       g.fillRect(0, 0, TILE, TILE);
-      g.strokeStyle = 'rgba(167,139,250,0.22)';
-      g.strokeRect(2, 2, TILE - 4, TILE - 4);
-    } else if (isCity) {
-      g.fillStyle = `hsl(${44 + hh * 6},32%,${64 + hh * 7}%)`;
-      g.fillRect(0, 0, TILE, TILE);
-      g.strokeStyle = 'rgba(120,113,108,0.26)';
+      g.strokeStyle = 'rgba(15,23,42,0.5)';
       g.lineWidth = 1;
       g.strokeRect(0.5, 0.5, TILE - 1, TILE - 1);
-      g.fillStyle = 'rgba(255,255,255,0.16)';
-      g.fillRect(2, 2, TILE - 4, 3);
+      g.strokeStyle = 'rgba(167,139,250,0.28)';
+      g.strokeRect(3, 3, TILE - 6, TILE - 6);
+      g.fillStyle = 'rgba(196,181,253,0.24)';
+      g.fillRect(14, 14, 4, 4);
+    } else if (isCity) {
+      g.fillStyle = `hsl(${42 + hh * 5},30%,${63 + hh * 6}%)`;
+      g.fillRect(0, 0, TILE, TILE);
+      // 错缝白金大理石砖
+      g.strokeStyle = 'rgba(120,113,108,0.32)';
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(0, 16);
+      g.lineTo(TILE, 16);
+      g.moveTo(16, 0);
+      g.lineTo(16, 16);
+      g.moveTo(8, 16);
+      g.lineTo(8, TILE);
+      g.moveTo(24, 16);
+      g.lineTo(24, TILE);
+      g.stroke();
+      g.fillStyle = 'rgba(255,255,255,0.22)';
+      g.fillRect(1, 1, 14, 2);
+      g.fillRect(17, 1, 14, 2);
+      g.fillRect(9, 17, 14, 2);
     } else {
       g.fillStyle = !isW2
-        ? `hsl(${42 + hh * 8},34%,${54 + hh * 8}%)`
-        : `hsl(${20 + hh * 10},16%,${32 + hh * 8}%)`;
+        ? `hsl(${41 + hh * 7},32%,${53 + hh * 7}%)`
+        : `hsl(${20 + hh * 8},17%,${31 + hh * 7}%)`;
       g.fillRect(0, 0, TILE, TILE);
-      for (let i = 0; i < 7; i++) {
-        const x = (hash2(v, i, 55) * TILE) | 0;
-        const y = (hash2(v, i, 66) * TILE) | 0;
+      // 错缝砌石纹理 + 碎石点缀
+      g.strokeStyle = !isW2 ? 'rgba(120, 98, 68, 0.24)' : 'rgba(15, 10, 12, 0.36)';
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(0, 16);
+      g.lineTo(TILE, 16);
+      g.moveTo(15 + (v % 2) * 3, 0);
+      g.lineTo(15 + (v % 2) * 3, 16);
+      g.moveTo(8 + (v % 3) * 4, 16);
+      g.lineTo(8 + (v % 3) * 4, TILE);
+      g.stroke();
+      g.fillStyle = !isW2 ? 'rgba(255, 248, 225, 0.16)' : 'rgba(251, 146, 60, 0.12)';
+      g.fillRect(2, 2, TILE - 4, 2);
+      for (let i = 0; i < 6; i++) {
+        const x = (hash2(v, i, 55) * (TILE - 4)) | 0;
+        const y = (hash2(v, i, 66) * (TILE - 4)) | 0;
         g.fillStyle = !isW2
-          ? `hsla(${38 + hh * 10},40%,${44 + hh * 10}%,.5)`
-          : `hsla(${14 + hh * 10},40%,${22 + hh * 8}%,.55)`;
-        g.fillRect(x, y, 2, 2);
+          ? `hsla(${37 + hh * 10},38%,${42 + hh * 8}%,.48)`
+          : `hsla(${14 + hh * 10},36%,${20 + hh * 7}%,.52)`;
+        g.fillRect(x, y, 2.5, 2);
       }
     }
     SPR_SAND.push(c);
@@ -238,22 +314,35 @@ function buildSpritesForPalette(worldId: WorldId): WorldSpriteSet {
     const c = mkCanvas(TILE, TILE);
     const g = c.getContext('2d')!;
     const hh = v / V;
-    g.fillStyle = isDungeon
-      ? `hsl(245,16%,${19 + hh * 7}%)`
-      : isCity
-      ? `hsl(215,14%,${38 + hh * 8}%)`
-      : !isW2
-      ? `hsl(215,7%,${31 + hh * 9}%)`
-      : `hsl(255,14%,${17 + hh * 7}%)`;
+    const baseL = isDungeon ? 19 + hh * 6 : isCity ? 38 + hh * 7 : !isW2 ? 31 + hh * 8 : 17 + hh * 6;
+    const baseHue = isDungeon ? 245 : isCity ? 215 : !isW2 ? 215 : 255;
+    const baseSat = isDungeon ? 16 : isCity ? 14 : !isW2 ? 8 : 14;
+    g.fillStyle = `hsl(${baseHue},${baseSat}%,${baseL}%)`;
     g.fillRect(0, 0, TILE, TILE);
-    for (let i = 0; i < 4; i++) {
-      const x = (hash2(v, i, 77) * TILE) | 0;
-      const y = (hash2(v, i, 88) * TILE) | 0;
+    // 岩层斜面与裂纹
+    g.fillStyle = `hsl(${baseHue},${baseSat}%,${baseL + 8}%)`;
+    g.beginPath();
+    g.moveTo(2, 2);
+    g.lineTo(20 + v * 2, 2);
+    g.lineTo(14, 13);
+    g.lineTo(2, 16);
+    g.closePath();
+    g.fill();
+    g.strokeStyle = 'rgba(10, 14, 24, 0.45)';
+    g.lineWidth = 1.1;
+    g.beginPath();
+    g.moveTo(3, 18);
+    g.lineTo(15, 13);
+    g.lineTo(28, 22);
+    g.stroke();
+    for (let i = 0; i < 3; i++) {
+      const x = (hash2(v, i, 77) * (TILE - 6)) + 3;
+      const y = (hash2(v, i, 88) * (TILE - 6)) + 3;
       g.fillStyle = isW2 || isDungeon
-        ? `hsla(12,60%,${40 + hh * 12}%,.32)`
-        : `hsla(215,10%,${45 + hh * 12}%,.5)`;
+        ? `hsla(14,72%,${46 + hh * 12}%,.36)`
+        : `hsla(215,12%,${48 + hh * 10}%,.48)`;
       g.beginPath();
-      g.arc(x + 2, y + 2, 2 + hh * 2, 0, TAU);
+      g.arc(x, y, 1.8 + hh * 1.4, 0, TAU);
       g.fill();
     }
     SPR_ROCK.push(c);
@@ -265,20 +354,23 @@ function buildSpritesForPalette(worldId: WorldId): WorldSpriteSet {
     const g = c.getContext('2d')!;
     const hh = v / V;
     g.fillStyle = isDungeon
-      ? `hsl(${252 + hh * 8},20%,${18 + hh * 5}%)`
+      ? `hsl(${252 + hh * 6},20%,${18 + hh * 4.5}%)`
       : isCity
-      ? `hsl(${34 + hh * 8},28%,${38 + hh * 7}%)`
+      ? `hsl(${34 + hh * 6},28%,${38 + hh * 6}%)`
       : !isW2
-      ? `hsl(${28 + hh * 8},26%,${19 + hh * 6}%)`
-      : `hsl(${12 + hh * 8},24%,${15 + hh * 5}%)`;
+      ? `hsl(${28 + hh * 6},28%,${20 + hh * 5.5}%)`
+      : `hsl(${12 + hh * 6},26%,${15.5 + hh * 4.5}%)`;
     g.fillRect(0, 0, TILE, TILE);
-    for (let i = 0; i < 5; i++) {
-      const x = (hash2(v, i, 99) * TILE) | 0;
-      const y = (hash2(v, i, 111) * TILE) | 0;
+    // 有机土块斑纹与小碎石
+    for (let i = 0; i < 6; i++) {
+      const x = 3 + hash2(v, i, 99) * (TILE - 6);
+      const y = 3 + hash2(v, i, 111) * (TILE - 6);
       g.fillStyle = !isW2
-        ? `hsla(${26 + hh * 10},30%,${26 + hh * 8}%,.6)`
-        : `hsla(${16 + hh * 10},42%,${28 + hh * 8}%,.5)`;
-      g.fillRect(x, y, 3, 2);
+        ? `hsla(${27 + hh * 10},32%,${27 + hh * 8}%,.52)`
+        : `hsla(${15 + hh * 10},45%,${27 + hh * 8}%,.45)`;
+      g.beginPath();
+      g.ellipse(x, y, 2.4, 1.4, hash2(v, i, 121), 0, TAU);
+      g.fill();
     }
     SPR_DIRT.push(c);
   }

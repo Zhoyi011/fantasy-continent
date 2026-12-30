@@ -1,11 +1,14 @@
 import { useRef, useState } from 'react';
 import { Backpack } from 'lucide-react';
+import { computeMobileControlLayout, type MobileControlLayoutSpec } from '../game/hudLayout';
 import { CLASS_DEFS } from '../game/rules';
 import type { HudSnapshot } from '../game/types';
 
 interface MobileControlsProps {
   hud: HudSnapshot;
+  layout?: MobileControlLayoutSpec;
   compact?: boolean;
+  ultraCompact?: boolean;
   onAttackHold: (held: boolean) => void;
   onTriggerSkill: (slot: 'q' | 'e' | 'c' | 'v' | 'dash' | 'potion') => void;
   onToggleInventory: () => void;
@@ -13,7 +16,9 @@ interface MobileControlsProps {
 
 export function MobileControls({
   hud,
+  layout: layoutProp,
   compact = false,
+  ultraCompact = false,
   onAttackHold,
   onTriggerSkill,
   onToggleInventory,
@@ -22,141 +27,163 @@ export function MobileControls({
   const [attackPressed, setAttackPressed] = useState(false);
   const attackTouchIdRef = useRef<number | null>(null);
 
+  const layout =
+    layoutProp ??
+    computeMobileControlLayout({
+      isPortrait: true,
+      viewportW: ultraCompact ? 340 : compact ? 390 : 480,
+      viewportH: 720,
+    });
+
   const s0 = cls.skills[0];
   const s1 = cls.skills[1];
   const s2 = cls.skills[2];
   const s3 = cls.skills[3];
 
   const potEmpty = hud.potions <= 0;
+  const { buttons } = layout;
 
   return (
     <div
       data-testid="mobile-action-cluster"
-      className={`pointer-events-auto relative select-none ${
-        compact ? 'w-[214px] h-[196px]' : 'w-[244px] h-[218px]'
-      }`}
-      style={{ touchAction: 'none' }}
+      data-layout-variant={layout.variant}
+      className="pointer-events-auto relative select-none"
+      style={{
+        width: `${layout.containerW}px`,
+        height: `${layout.containerH}px`,
+        touchAction: 'none',
+      }}
     >
-      {/* Bag Button (Top-Right) */}
-      <TouchCircleButton
-        size={compact ? 40 : 44}
-        className={`absolute border-amber-400/60 bg-slate-950/75 text-amber-200 ${
-          compact ? 'right-0.5 top-0' : 'right-1 top-0'
-        }`}
-        onTrigger={onToggleInventory}
-        ariaLabel={`打开背包 (${hud.inventory.length})`}
-        badge={hud.inventory.length > 0 ? String(hud.inventory.length) : undefined}
-        badgeTone="amber"
-      >
-        <Backpack className={`${compact ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-amber-300`} />
-        <span className="text-[8px] font-bold leading-none mt-0.5">背包</span>
-      </TouchCircleButton>
+      {/* Bag Button (Portrait only; in Landscape it sits cleanly under the Top-Right Map & Time strip) */}
+      {layout.showBagInCluster && buttons.bag && (
+        <TouchCircleButton
+          size={buttons.bag.size}
+          right={buttons.bag.right}
+          bottom={buttons.bag.bottom}
+          className="border-amber-400/65 bg-slate-950/78 text-amber-200"
+          onTrigger={onToggleInventory}
+          ariaLabel={`打开背包 (${hud.inventory.length})`}
+          badge={hud.inventory.length > 0 ? String(hud.inventory.length) : undefined}
+          badgeTone="amber"
+        >
+          <Backpack className={`${layout.bagIconClass} text-amber-300`} />
+          <span className={`${layout.labelTextClass} font-bold leading-none mt-0.5`}>背包</span>
+        </TouchCircleButton>
+      )}
 
-      {/* Dash Button (Top Middle-Right) */}
+      {/* Dash Button */}
       <TouchCircleButton
-        size={compact ? 42 : 46}
+        size={buttons.dash.size}
+        right={buttons.dash.right}
+        bottom={buttons.dash.bottom}
         cdRatio={hud.cdDash}
-        className={`absolute border-cyan-300/60 bg-slate-950/75 text-cyan-100 ${
-          compact ? 'right-[52px] top-0' : 'right-[58px] top-0'
-        }`}
+        className="border-cyan-300/65 bg-slate-950/78 text-cyan-100"
         onTrigger={() => onTriggerSkill('dash')}
         ariaLabel="冲刺闪避"
       >
-        <span className={`${compact ? 'text-sm' : 'text-base'} leading-none`}>💨</span>
-        <span className="text-[8px] font-bold leading-none mt-0.5">冲刺</span>
+        <span className={`${layout.utilityIconTextClass} leading-none`}>💨</span>
+        <span className={`${layout.labelTextClass} font-bold leading-none mt-0.5`}>冲刺</span>
       </TouchCircleButton>
 
       {/* Skill 1 (Q) */}
       <TouchCircleButton
-        size={compact ? 46 : 52}
+        size={buttons.q.size}
+        right={buttons.q.right}
+        bottom={buttons.q.bottom}
         cdRatio={hud.cdSkills[0] ?? hud.cdQ}
         dimmed={hud.mp < s0.mpCost}
-        className={`absolute border-sky-400/75 bg-slate-900/80 text-slate-100 ${
-          compact ? 'right-[104px] top-[8px]' : 'right-[116px] top-[6px]'
-        }`}
+        className="border-sky-400/80 bg-slate-900/84 text-slate-100"
         onTrigger={() => onTriggerSkill('q')}
         ariaLabel={`${s0.name} (技能Q)`}
         badge={`Lv${hud.skillLevels[0] ?? 1}`}
         badgeTone="slate"
       >
-        <span className={`${compact ? 'text-base' : 'text-lg'} leading-none`}>{s0.icon}</span>
-        <span className="text-[8px] font-bold leading-none mt-0.5 max-w-[40px] truncate">
+        <span className={`${layout.iconTextClass} leading-none`}>{s0.icon}</span>
+        <span
+          className={`${layout.labelTextClass} font-bold leading-none mt-0.5 ${layout.skillLabelMaxWidthClass} truncate`}
+        >
           {s0.name}
         </span>
       </TouchCircleButton>
 
       {/* Skill 2 (E) */}
       <TouchCircleButton
-        size={compact ? 46 : 52}
+        size={buttons.e.size}
+        right={buttons.e.right}
+        bottom={buttons.e.bottom}
         cdRatio={hud.cdSkills[1] ?? hud.cdE}
         dimmed={hud.mp < s1.mpCost}
-        className={`absolute border-violet-400/75 bg-slate-900/80 text-slate-100 ${
-          compact ? 'right-[156px] top-[34px]' : 'right-[174px] top-[36px]'
-        }`}
+        className="border-violet-400/80 bg-slate-900/84 text-slate-100"
         onTrigger={() => onTriggerSkill('e')}
         ariaLabel={`${s1.name} (技能E)`}
         badge={`Lv${hud.skillLevels[1] ?? 1}`}
         badgeTone="slate"
       >
-        <span className={`${compact ? 'text-base' : 'text-lg'} leading-none`}>{s1.icon}</span>
-        <span className="text-[8px] font-bold leading-none mt-0.5 max-w-[40px] truncate">
+        <span className={`${layout.iconTextClass} leading-none`}>{s1.icon}</span>
+        <span
+          className={`${layout.labelTextClass} font-bold leading-none mt-0.5 ${layout.skillLabelMaxWidthClass} truncate`}
+        >
           {s1.name}
         </span>
       </TouchCircleButton>
 
       {/* Skill 3 (C) */}
       <TouchCircleButton
-        size={compact ? 46 : 52}
+        size={buttons.c.size}
+        right={buttons.c.right}
+        bottom={buttons.c.bottom}
         cdRatio={hud.cdSkills[2] ?? hud.cdC}
         dimmed={hud.mp < s2.mpCost}
-        className={`absolute border-emerald-400/75 bg-slate-900/80 text-slate-100 ${
-          compact ? 'right-[160px] top-[88px]' : 'right-[180px] top-[98px]'
-        }`}
+        className="border-emerald-400/80 bg-slate-900/84 text-slate-100"
         onTrigger={() => onTriggerSkill('c')}
         ariaLabel={`${s2.name} (技能C)`}
         badge={`Lv${hud.skillLevels[2] ?? 1}`}
         badgeTone="slate"
       >
-        <span className={`${compact ? 'text-base' : 'text-lg'} leading-none`}>{s2.icon}</span>
-        <span className="text-[8px] font-bold leading-none mt-0.5 max-w-[40px] truncate">
+        <span className={`${layout.iconTextClass} leading-none`}>{s2.icon}</span>
+        <span
+          className={`${layout.labelTextClass} font-bold leading-none mt-0.5 ${layout.skillLabelMaxWidthClass} truncate`}
+        >
           {s2.name}
         </span>
       </TouchCircleButton>
 
       {/* Skill 4 Ultimate (V) */}
       <TouchCircleButton
-        size={compact ? 48 : 54}
+        size={buttons.v.size}
+        right={buttons.v.right}
+        bottom={buttons.v.bottom}
         cdRatio={hud.cdSkills[3] ?? hud.cdV}
         dimmed={hud.mp < s3.mpCost}
-        className={`absolute border-amber-400/80 bg-slate-900/85 text-amber-100 ${
-          compact ? 'right-[120px] bottom-[8px]' : 'right-[136px] bottom-[10px]'
-        }`}
+        className="border-amber-400/85 bg-slate-900/88 text-amber-100 shadow-[0_6px_22px_rgba(245,158,11,0.22)]"
         onTrigger={() => onTriggerSkill('v')}
         ariaLabel={`${s3.name} (终极技V)`}
         badge={`Lv${hud.skillLevels[3] ?? 1}`}
         badgeTone="amber"
       >
-        <span className={`${compact ? 'text-base' : 'text-lg'} leading-none`}>{s3.icon}</span>
-        <span className="text-[8px] font-bold leading-none mt-0.5 max-w-[42px] truncate">
+        <span className={`${layout.iconTextClass} leading-none`}>{s3.icon}</span>
+        <span
+          className={`${layout.labelTextClass} font-bold leading-none mt-0.5 ${layout.skillLabelMaxWidthClass} truncate`}
+        >
           {s3.name}
         </span>
       </TouchCircleButton>
 
       {/* Potion Button (R) */}
       <TouchCircleButton
-        size={compact ? 42 : 48}
+        size={buttons.potion.size}
+        right={buttons.potion.right}
+        bottom={buttons.potion.bottom}
         cdRatio={hud.cdPot}
         dimmed={potEmpty}
-        className={`absolute border-emerald-400/70 bg-slate-900/80 text-emerald-100 ${
-          compact ? 'right-[70px] bottom-0' : 'right-[82px] bottom-0'
-        }`}
+        className="border-emerald-400/75 bg-slate-900/84 text-emerald-100"
         onTrigger={() => onTriggerSkill('potion')}
         ariaLabel={`喝药水 (${hud.potions})`}
         badge={String(hud.potions)}
         badgeTone={potEmpty ? 'slate' : 'emerald'}
       >
-        <span className={`${compact ? 'text-sm' : 'text-base'} leading-none`}>🧪</span>
-        <span className="text-[8px] font-bold leading-none mt-0.5">药水</span>
+        <span className={`${layout.utilityIconTextClass} leading-none`}>🧪</span>
+        <span className={`${layout.labelTextClass} font-bold leading-none mt-0.5`}>药水</span>
       </TouchCircleButton>
 
       {/* Primary Large Auto-Aim Attack Button */}
@@ -164,7 +191,13 @@ export function MobileControls({
         type="button"
         tabIndex={-1}
         aria-label={`自动索敌普攻 (${cls.basicAttackName})`}
-        style={{ touchAction: 'none' }}
+        style={{
+          width: `${buttons.attack.size}px`,
+          height: `${buttons.attack.size}px`,
+          right: `${buttons.attack.right}px`,
+          bottom: `${buttons.attack.bottom}px`,
+          touchAction: 'none',
+        }}
         onTouchStart={(e) => {
           e.stopPropagation();
           if (attackTouchIdRef.current !== null) return;
@@ -214,18 +247,18 @@ export function MobileControls({
             onAttackHold(false);
           }
         }}
-        className={`absolute right-0 rounded-full border-[3px] flex flex-col items-center justify-center overflow-hidden shadow-[0_8px_28px_rgba(0,0,0,0.65)] transition-transform duration-75 cursor-pointer ${
-          compact ? 'bottom-1.5 w-[64px] h-[64px]' : 'bottom-2 w-[74px] h-[74px]'
-        } ${
+        className={`absolute rounded-full border-[3px] flex flex-col items-center justify-center overflow-hidden shadow-[0_8px_28px_rgba(0,0,0,0.65)] transition-transform duration-75 cursor-pointer ${
           attackPressed
             ? 'scale-92 bg-amber-500/85 border-amber-200 text-slate-950'
-            : 'bg-slate-900/80 hover:bg-slate-800/85 border-amber-400/85 text-amber-100'
+            : 'bg-slate-900/82 hover:bg-slate-800/85 border-amber-400/85 text-amber-100'
         }`}
       >
-        <span className={`${compact ? 'text-xl' : 'text-2xl'} leading-none`}>
+        <span className={`${layout.attackIconTextClass} leading-none`}>
           {cls.basicAttackIcon}
         </span>
-        <span className="text-[10px] sm:text-[11px] font-black tracking-wide leading-none mt-1">
+        <span
+          className={`${layout.attackLabelTextClass} font-black tracking-wide leading-none mt-1`}
+        >
           普攻
         </span>
         <div
@@ -239,6 +272,8 @@ export function MobileControls({
 
 interface TouchCircleButtonProps {
   size: number;
+  right: number;
+  bottom: number;
   cdRatio?: number;
   dimmed?: boolean;
   className?: string;
@@ -251,6 +286,8 @@ interface TouchCircleButtonProps {
 
 function TouchCircleButton({
   size,
+  right,
+  bottom,
   cdRatio = 0,
   dimmed = false,
   className = '',
@@ -275,7 +312,13 @@ function TouchCircleButton({
       type="button"
       tabIndex={-1}
       aria-label={ariaLabel}
-      style={{ width: `${size}px`, height: `${size}px`, touchAction: 'none' }}
+      style={{
+        width: `${size}px`,
+        height: `${size}px`,
+        right: `${right}px`,
+        bottom: `${bottom}px`,
+        touchAction: 'none',
+      }}
       onTouchStart={(e) => {
         e.stopPropagation();
         lastTouchTsRef.current = Date.now();
@@ -297,11 +340,11 @@ function TouchCircleButton({
         e.currentTarget.blur();
         onTrigger();
       }}
-      className={`rounded-full border-2 flex flex-col items-center justify-center shadow-[0_6px_18px_rgba(0,0,0,0.55)] transition-transform duration-75 cursor-pointer ${
+      className={`absolute rounded-full border-2 flex flex-col items-center justify-center shadow-[0_6px_18px_rgba(0,0,0,0.55)] transition-transform duration-75 cursor-pointer ${
         pressed ? 'scale-90 brightness-125' : ''
       } ${dimmed ? 'opacity-55' : 'opacity-100'} ${className}`}
     >
-      <div className="relative w-full h-full rounded-full overflow-hidden flex flex-col items-center justify-center">
+      <div className="relative w-full h-full rounded-full overflow-hidden flex flex-col items-center justify-center px-0.5">
         {children}
         {cdRatio > 0 && (
           <div

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Compass, Globe, Laptop, Lock, Play, Plus, Trash2, UserCheck, X } from 'lucide-react';
 import {
   ARCHETYPE_LIST,
@@ -45,6 +45,17 @@ export function SaveSlotModal({
   const [nameError, setNameError] = useState<string | null>(null);
 
   const novice = CLASS_DEFS.novice;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const validateOnlineName = (): string | null => {
     if (!isOnline) return undefined as unknown as string;

@@ -411,7 +411,7 @@ export function WorldMapModal({
 
         {/* Mobile World Switcher (visible below md when in safe zone) */}
         {onSwitchWorld && inSafeZone && world.worldId !== 'dungeon' && (
-          <div className="mt-2 flex md:hidden items-center gap-1.5 overflow-x-auto shrink-0">
+          <div className="mt-2 flex md:hidden items-center gap-1.5 overflow-x-auto game-scroll-x shrink-0">
             {(
               [
                 { id: 'world1', label: '晨曦大陆' },

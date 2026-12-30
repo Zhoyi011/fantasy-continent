@@ -15,6 +15,12 @@ import {
   MELEE_CLASSES,
   RANGED_CLASSES,
 } from './catalog.ts';
+import {
+  DEFAULT_GRAPHICS_DETAILS,
+  DEFAULT_GRAPHICS_PRESET,
+  getSunStageLabel,
+  resolveGraphicsPresetFromDetails,
+} from './graphics.ts';
 import type {
   AccountData,
   AchievementDef,
@@ -24,8 +30,12 @@ import type {
   ClassId,
   ComputedStats,
   CraftRecipeDef,
+  DailyCheckInMap,
+  DailyCheckInRecord,
+  DailyCheckInRewardKind,
   DayPhase,
   DungeonFloorDef,
+  EffectQualityLevel,
   EliteAffixDef,
   EliteAffixId,
   EquippedGear,
@@ -35,6 +45,10 @@ import type {
   GearRarity,
   GearSlot,
   GearWeaponSubtype,
+  GraphicsDetailsConfig,
+  KeybindingAction,
+  KeybindingsConfig,
+  LightingQualityLevel,
   MaterialBag,
   MaterialId,
   PartyState,
@@ -43,11 +57,14 @@ import type {
   QuestType,
   SaveSlotData,
   SaveSlotId,
+  ShadowQualityLevel,
   ShopItemDef,
+  SingleplayerCheckInWorldId,
   SkillBookItem,
   SkillSlotIndex,
   TalentDef,
   TalentLevels,
+  TargetPriority,
   TimeOfDayInfo,
   WeaponKind,
   WeatherInfo,
@@ -366,21 +383,25 @@ export function getBreakthroughQuestForTier(
   worldId: WorldId
 ): QuestDef {
   const safeTier = Math.max(0, Math.floor(breakthroughTier));
+  const tierNum = safeTier + 1;
   const cap = getBreakthroughCap(safeTier);
-  const nextRealm = getRealmName(safeTier + 1);
-  const targetBossCount = Math.min(6, 1 + safeTier);
+  const nextRealm = getRealmName(tierNum);
+  const targetBossCount = tierNum;
+  const targetMobCount = tierNum * 80;
   const worldHint =
     safeTier === 0
       ? worldId === 'world1'
         ? '晨曦大陆'
-        : '当前世界'
-      : '烈焰深渊或试炼之塔高阶首领';
+        : '各大世界野外祭坛'
+      : '烈焰深渊（第二世界）或各大世界野外祭坛';
   return {
-    id: `breakthrough_tier_${safeTier + 1}`,
+    id: `breakthrough_tier_${tierNum}`,
     type: 'kill_boss',
-    title: `破境试炼 ${safeTier + 1} 阶 · 晋升${nextRealm} (Lv.${cap}→Lv.${cap + 10})`,
-    desc: `前往【${worldHint}】连续讨伐 ${targetBossCount} 位领主 BOSS，完成后找当前世界长老突破！`,
+    altType: 'kill_mobs',
+    title: `破境试炼 ${tierNum} 阶 · 晋升${nextRealm} (Lv.${cap}→Lv.${cap + 10})`,
+    desc: `前往【${worldHint}】讨伐 ${targetBossCount} 位世界领主 BOSS，或者累计击杀 ${targetMobCount} 只小怪（试炼之塔首领不计入突破），完成后找当前世界长老突破！`,
     target: targetBossCount,
+    altTarget: targetMobCount,
     rewardGold: 420 + safeTier * 320,
     rewardExp: 180 + safeTier * 170,
     isBreakthrough: true,
@@ -398,7 +419,7 @@ export function canUnlockHiddenClass(
   return level >= HIDDEN_CLASS_UNLOCK_LEVEL;
 }
 
-export const DEATH_LEVEL_PENALTY = 5;
+export const DEATH_LEVEL_PENALTY = 1;
 
 export function shouldApplyDeathLevelPenalty(worldId: WorldId): boolean {
   return worldId !== 'dungeon';
@@ -749,12 +770,281 @@ export const DEFAULT_TALENTS: TalentLevels = {
   potCapLv: 0,
 };
 
+export const DEFAULT_KEYBINDINGS: KeybindingsConfig = {
+  attack: 'J',
+  skill1: 'Q',
+  skill2: 'E',
+  skill3: 'C',
+  skill4: 'V',
+  dash: 'Space',
+  potion: 'R',
+  interact: 'F',
+  inventory: 'B',
+  worldMap: 'N',
+  dungeon: 'T',
+  social: 'P',
+  mute: 'M',
+};
+
+export const KEYBINDING_ACTIONS_META: {
+  action: KeybindingAction;
+  label: string;
+  group: 'combat' | 'panel';
+}[] = [
+  { action: 'attack', label: '普通攻击', group: 'combat' },
+  { action: 'skill1', label: '职业技能 1', group: 'combat' },
+  { action: 'skill2', label: '职业技能 2', group: 'combat' },
+  { action: 'skill3', label: '职业技能 3', group: 'combat' },
+  { action: 'skill4', label: '终极技能 4', group: 'combat' },
+  { action: 'dash', label: '冲刺闪避', group: 'combat' },
+  { action: 'potion', label: '治疗药水', group: 'combat' },
+  { action: 'interact', label: '场景交互', group: 'combat' },
+  { action: 'inventory', label: '背包与技能书', group: 'panel' },
+  { action: 'worldMap', label: '全境大地图', group: 'panel' },
+  { action: 'dungeon', label: '试炼之塔', group: 'panel' },
+  { action: 'social', label: '联机与组队', group: 'panel' },
+  { action: 'mute', label: '切换静音', group: 'panel' },
+];
+
+export const TARGET_PRIORITY_OPTIONS: {
+  id: TargetPriority;
+  label: string;
+  desc: string;
+}[] = [
+  { id: 'nearest', label: '最靠近', desc: '优先攻击距离最近的敌人（默认）' },
+  { id: 'boss_first', label: '优先首领', desc: '射程内有首领时优先锁定首领' },
+  { id: 'lowest_hp_pct', label: '血量百分比最低', desc: '优先收割残血百分比最低的敌人' },
+  { id: 'lowest_hp', label: '生命值最低', desc: '优先攻击当前剩余血量最少的敌人' },
+  { id: 'elite_first', label: '优先精英怪', desc: '优先锁定精英与强敌，再清理杂兵' },
+];
+
 export const DEFAULT_SETTINGS: GameSettings = {
   muted: false,
   bgmEnabled: true,
   sfxVolume: 0.75,
   bgmVolume: 0.35,
+  targetPriority: 'nearest',
+  autoAimEnabled: true,
+  screenShake: true,
+  showDamageNumbers: true,
+  graphicsPreset: DEFAULT_GRAPHICS_PRESET,
+  particleQuality: DEFAULT_GRAPHICS_DETAILS.particleQuality,
+  weatherQuality: DEFAULT_GRAPHICS_DETAILS.weatherQuality,
+  shadowQuality: DEFAULT_GRAPHICS_DETAILS.shadowQuality,
+  lightingQuality: DEFAULT_GRAPHICS_DETAILS.lightingQuality,
+  showFps: false,
+  keybindings: { ...DEFAULT_KEYBINDINGS },
 };
+
+const RESERVED_OR_MOVEMENT_KEYS = new Set<string>([
+  'ESCAPE',
+  'ENTER',
+  'META',
+  'OS',
+  'CONTEXTMENU',
+  'CAPSLOCK',
+  'NUMLOCK',
+  'SCROLLLOCK',
+  'PRINTSCREEN',
+  'PAUSE',
+  'DEAD',
+  'UNIDENTIFIED',
+  'CONTROL',
+  'ALT',
+  'W',
+  'A',
+  'S',
+  'D',
+  'ARROWUP',
+  'ARROWDOWN',
+  'ARROWLEFT',
+  'ARROWRIGHT',
+]);
+
+export function normalizeBindableKey(rawKey: string, code?: string): string | null {
+  if (!rawKey && !code) return null;
+  if (rawKey === ' ' || code === 'Space') return 'Space';
+  if (rawKey === 'Shift' || code === 'ShiftLeft' || code === 'ShiftRight') return 'Shift';
+  if (rawKey === 'Tab' || code === 'Tab') return 'Tab';
+
+  const upperRaw = rawKey.toUpperCase();
+  if (RESERVED_OR_MOVEMENT_KEYS.has(upperRaw)) return null;
+
+  if (/^F([1-9]|1[0-2])$/i.test(rawKey)) {
+    return upperRaw;
+  }
+
+  if (code && /^Key([A-Z])$/.test(code)) {
+    const letter = code.slice(3);
+    if (RESERVED_OR_MOVEMENT_KEYS.has(letter)) return null;
+    return letter;
+  }
+
+  if (code && /^Digit([0-9])$/.test(code)) {
+    return code.slice(5);
+  }
+
+  if (rawKey.length === 1) {
+    const ch = rawKey.toUpperCase();
+    if (RESERVED_OR_MOVEMENT_KEYS.has(ch)) return null;
+    if (/^[A-Z0-9\-=[\];',./`\\]$/.test(ch)) {
+      return ch;
+    }
+  }
+  return null;
+}
+
+export function normalizeEventKeyToken(rawKey: string, code?: string): string {
+  if (rawKey === ' ' || code === 'Space') return 'Space';
+  if (rawKey === 'Shift' || code === 'ShiftLeft' || code === 'ShiftRight') return 'Shift';
+  if (rawKey === 'Tab' || code === 'Tab') return 'Tab';
+  if (/^F([1-9]|1[0-2])$/i.test(rawKey)) return rawKey.toUpperCase();
+  if (code && /^Key([A-Z])$/.test(code)) return code.slice(3);
+  if (code && /^Digit([0-9])$/.test(code)) return code.slice(5);
+  return rawKey.length === 1 ? rawKey.toUpperCase() : rawKey;
+}
+
+export function formatKeybindingLabel(binding: string): string {
+  if (!binding) return '-';
+  if (binding === ' ') return 'Space';
+  return binding;
+}
+
+export function rebindKeybinding(
+  current: KeybindingsConfig,
+  action: KeybindingAction,
+  rawKey: string,
+  code?: string
+):
+  | { ok: true; next: KeybindingsConfig; key: string; swappedWith?: KeybindingAction }
+  | { ok: false; reason: string } {
+  const norm = normalizeBindableKey(rawKey, code);
+  if (!norm) {
+    return {
+      ok: false,
+      reason: 'WASD / 方向键与 Enter / ESC 为系统固定按键，请选择其他按键',
+    };
+  }
+  const next: KeybindingsConfig = { ...current };
+  const prevKey = current[action];
+  let swappedWith: KeybindingAction | undefined;
+  for (const meta of KEYBINDING_ACTIONS_META) {
+    if (meta.action !== action && next[meta.action] === norm) {
+      swappedWith = meta.action;
+      next[meta.action] = prevKey;
+      break;
+    }
+  }
+  next[action] = norm;
+  return { ok: true, next, key: norm, swappedWith };
+}
+
+export function sanitizeKeybindings(raw: unknown): KeybindingsConfig {
+  const base: KeybindingsConfig = { ...DEFAULT_KEYBINDINGS };
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Partial<Record<KeybindingAction, unknown>>;
+  const used = new Set<string>();
+  const resolved: Partial<KeybindingsConfig> = {};
+
+  for (const meta of KEYBINDING_ACTIONS_META) {
+    const candidate = typeof obj[meta.action] === 'string' ? normalizeBindableKey(obj[meta.action] as string) : null;
+    if (candidate && !used.has(candidate)) {
+      resolved[meta.action] = candidate;
+      used.add(candidate);
+    }
+  }
+  for (const meta of KEYBINDING_ACTIONS_META) {
+    if (resolved[meta.action]) continue;
+    const defKey = DEFAULT_KEYBINDINGS[meta.action];
+    if (!used.has(defKey)) {
+      resolved[meta.action] = defKey;
+      used.add(defKey);
+    } else {
+      const fallbackPool = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'Z', 'X', 'G', 'H', 'K', 'L', 'U', 'I', 'O'];
+      const free = fallbackPool.find((k) => !used.has(k)) ?? defKey;
+      resolved[meta.action] = free;
+      used.add(free);
+    }
+  }
+  return resolved as KeybindingsConfig;
+}
+
+const VALID_TARGET_PRIORITIES = new Set<TargetPriority>([
+  'nearest',
+  'boss_first',
+  'lowest_hp_pct',
+  'lowest_hp',
+  'elite_first',
+]);
+
+const VALID_EFFECT_QUALITIES = new Set<EffectQualityLevel>(['off', 'low', 'medium', 'high', 'ultra']);
+const VALID_SHADOW_QUALITIES = new Set<ShadowQualityLevel>(['off', 'blob', 'directional', 'soft_long']);
+const VALID_LIGHTING_QUALITIES = new Set<LightingQualityLevel>([
+  'off',
+  'basic',
+  'enhanced',
+  'high',
+  'cinematic',
+]);
+
+export function sanitizeGameSettings(raw: unknown): GameSettings {
+  const s = raw && typeof raw === 'object' ? (raw as Partial<GameSettings>) : {};
+  const targetPriority: TargetPriority =
+    typeof s.targetPriority === 'string' && VALID_TARGET_PRIORITIES.has(s.targetPriority as TargetPriority)
+      ? (s.targetPriority as TargetPriority)
+      : DEFAULT_SETTINGS.targetPriority;
+
+  const details: GraphicsDetailsConfig = {
+    particleQuality:
+      typeof s.particleQuality === 'string' &&
+      VALID_EFFECT_QUALITIES.has(s.particleQuality as EffectQualityLevel)
+        ? (s.particleQuality as EffectQualityLevel)
+        : DEFAULT_SETTINGS.particleQuality,
+    weatherQuality:
+      typeof s.weatherQuality === 'string' &&
+      VALID_EFFECT_QUALITIES.has(s.weatherQuality as EffectQualityLevel)
+        ? (s.weatherQuality as EffectQualityLevel)
+        : DEFAULT_SETTINGS.weatherQuality,
+    shadowQuality:
+      typeof s.shadowQuality === 'string' &&
+      VALID_SHADOW_QUALITIES.has(s.shadowQuality as ShadowQualityLevel)
+        ? (s.shadowQuality as ShadowQualityLevel)
+        : DEFAULT_SETTINGS.shadowQuality,
+    lightingQuality:
+      typeof s.lightingQuality === 'string' &&
+      VALID_LIGHTING_QUALITIES.has(s.lightingQuality as LightingQualityLevel)
+        ? (s.lightingQuality as LightingQualityLevel)
+        : DEFAULT_SETTINGS.lightingQuality,
+  };
+
+  return {
+    muted: Boolean(s.muted),
+    bgmEnabled: s.bgmEnabled === undefined ? DEFAULT_SETTINGS.bgmEnabled : Boolean(s.bgmEnabled),
+    sfxVolume:
+      typeof s.sfxVolume === 'number' && isFinite(s.sfxVolume)
+        ? Math.max(0, Math.min(1, s.sfxVolume))
+        : DEFAULT_SETTINGS.sfxVolume,
+    bgmVolume:
+      typeof s.bgmVolume === 'number' && isFinite(s.bgmVolume)
+        ? Math.max(0, Math.min(1, s.bgmVolume))
+        : DEFAULT_SETTINGS.bgmVolume,
+    targetPriority,
+    autoAimEnabled:
+      s.autoAimEnabled === undefined ? DEFAULT_SETTINGS.autoAimEnabled : Boolean(s.autoAimEnabled),
+    screenShake: s.screenShake === undefined ? DEFAULT_SETTINGS.screenShake : Boolean(s.screenShake),
+    showDamageNumbers:
+      s.showDamageNumbers === undefined
+        ? DEFAULT_SETTINGS.showDamageNumbers
+        : Boolean(s.showDamageNumbers),
+    graphicsPreset: resolveGraphicsPresetFromDetails(details),
+    particleQuality: details.particleQuality,
+    weatherQuality: details.weatherQuality,
+    shadowQuality: details.shadowQuality,
+    lightingQuality: details.lightingQuality,
+    showFps: typeof s.showFps === 'boolean' ? s.showFps : DEFAULT_SETTINGS.showFps,
+    keybindings: sanitizeKeybindings(s.keybindings),
+  };
+}
 
 export function generateFriendCode(uid = 'guest'): string {
   let h = 2166136261;
@@ -780,12 +1070,13 @@ export function createDefaultAccountData(
     talents: { ...DEFAULT_TALENTS },
     bestiary: {},
     unlockedAchievements: [],
+    dailyCheckIns: {},
     slots: {
       slot1: null,
       slot2: null,
       slot3: null,
     },
-    settings: { ...DEFAULT_SETTINGS },
+    settings: sanitizeGameSettings(DEFAULT_SETTINGS),
   };
 }
 
@@ -845,11 +1136,11 @@ export function canClassEquipItem(classId: ClassId, item: GearItem): boolean {
 }
 
 export function getNpcInteractRadius(isTouchMode: boolean): number {
-  return isTouchMode ? 148 : 108;
+  return isTouchMode ? 78 : 62;
 }
 
 export function getSignpostInteractRadius(isTouchMode: boolean): number {
-  return isTouchMode ? 136 : 104;
+  return isTouchMode ? 68 : 54;
 }
 
 export function getCanvasTapInteractConfig(isTouchMode: boolean): {
@@ -857,8 +1148,8 @@ export function getCanvasTapInteractConfig(isTouchMode: boolean): {
   maxPlayerReach: number;
 } {
   return isTouchMode
-    ? { tapHitRadius: 88, maxPlayerReach: 220 }
-    : { tapHitRadius: 68, maxPlayerReach: 165 };
+    ? { tapHitRadius: 38, maxPlayerReach: 108 }
+    : { tapHitRadius: 30, maxPlayerReach: 88 };
 }
 
 function doesWeaponSubtypeMatchClassKind(
@@ -1770,6 +2061,10 @@ export const DAY_CYCLE_DURATION = 120;
 export function getTimeOfDay(gameTime: number, cycleDuration = DAY_CYCLE_DURATION): TimeOfDayInfo {
   const raw = (gameTime / cycleDuration + 0.22) % 1;
   const p = raw < 0 ? raw + 1 : raw;
+  const smooth01 = (x: number) => {
+    const c = Math.max(0, Math.min(1, x));
+    return c * c * (3 - 2 * c);
+  };
 
   let phase: DayPhase = '白天';
   let darkness = 0;
@@ -1777,24 +2072,28 @@ export function getTimeOfDay(gameTime: number, cycleDuration = DAY_CYCLE_DURATIO
 
   if (p < 0.15) {
     phase = '黎明';
-    const t = p / 0.15;
-    darkness = 0.72 * (1 - t);
-    tintColor = `rgba(30, 41, 78, ${darkness.toFixed(3)})`;
+    const t = smooth01(p / 0.15);
+    darkness = 0.56 * (1 - t);
+    tintColor = `rgba(18, 28, 60, ${darkness.toFixed(3)})`;
   } else if (p < 0.55) {
     phase = '白天';
     darkness = 0;
     tintColor = 'rgba(0, 0, 0, 0)';
   } else if (p < 0.72) {
     phase = '黄昏';
-    const t = (p - 0.55) / 0.17;
-    darkness = t * 0.52;
-    const warmAlpha = Math.sin(t * Math.PI) * 0.22;
-    tintColor = `rgba(120, 45, 25, ${warmAlpha.toFixed(3)})`;
+    const t = smooth01((p - 0.55) / 0.17);
+    darkness = t * 0.56;
+    const warmW = Math.sin(t * Math.PI);
+    const r = Math.round(120 * warmW + 6 * (1 - warmW));
+    const g = Math.round(45 * warmW + 12 * (1 - warmW));
+    const b = Math.round(25 * warmW + 32 * (1 - warmW));
+    const alpha = Math.max(t * 0.56, Math.sin(t * Math.PI) * 0.28);
+    tintColor = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
   } else {
     phase = '夜晚';
     const t = (p - 0.72) / 0.28;
-    const arch = t < 0.2 ? t / 0.2 : t > 0.85 ? (1 - t) / 0.15 : 1;
-    darkness = 0.52 + arch * 0.24;
+    const arch = Math.sin(Math.max(0, Math.min(1, t)) * Math.PI);
+    darkness = 0.56 + arch * 0.26;
     tintColor = `rgba(6, 12, 32, ${darkness.toFixed(3)})`;
   }
 
@@ -1804,6 +2103,7 @@ export function getTimeOfDay(gameTime: number, cycleDuration = DAY_CYCLE_DURATIO
 
   return {
     phase,
+    stageLabel: getSunStageLabel(p),
     cycleProgress: p,
     darkness,
     tintColor,
@@ -1822,7 +2122,17 @@ export const WEATHER_DEFS: Record<WeatherKind, WeatherInfo> = {
     critBonusPct: 0,
     fireDmgMult: 1.0,
     overlayTint: 'rgba(0, 0, 0, 0)',
-    effectSummary: '视野开阔，无额外属性增减益',
+    effectSummary: '视野开阔，暖阳清晰',
+  },
+  breeze: {
+    kind: 'breeze',
+    label: '微风落英',
+    icon: '🌸',
+    speedMult: 1.03,
+    critBonusPct: 2,
+    fireDmgMult: 1.0,
+    overlayTint: 'rgba(255, 214, 168, 0.03)',
+    effectSummary: '移速 +3% · 暴击 +2% · 晴空落英',
   },
   drizzle: {
     kind: 'drizzle',
@@ -1868,22 +2178,22 @@ export const WEATHER_DEFS: Record<WeatherKind, WeatherInfo> = {
 
 const WORLD_WEATHER_POOLS: Record<WorldId, Record<DayPhase, WeatherKind[]>> = {
   world1: {
-    白天: ['clear', 'clear', 'drizzle', 'thunderstorm', 'fog'],
-    黄昏: ['drizzle', 'fog', 'thunderstorm', 'clear'],
-    夜晚: ['fog', 'drizzle', 'thunderstorm', 'clear'],
-    黎明: ['fog', 'drizzle', 'clear', 'snow'],
+    白天: ['clear', 'breeze', 'clear', 'breeze', 'clear', 'drizzle', 'fog'],
+    黄昏: ['breeze', 'clear', 'breeze', 'clear', 'drizzle', 'fog'],
+    夜晚: ['clear', 'breeze', 'fog', 'drizzle', 'thunderstorm'],
+    黎明: ['breeze', 'clear', 'clear', 'fog', 'drizzle'],
   },
   world2: {
-    白天: ['clear', 'fog', 'thunderstorm', 'snow'],
-    黄昏: ['fog', 'thunderstorm', 'clear', 'snow'],
+    白天: ['clear', 'breeze', 'fog', 'thunderstorm', 'snow'],
+    黄昏: ['fog', 'thunderstorm', 'clear', 'breeze', 'snow'],
     夜晚: ['thunderstorm', 'fog', 'snow', 'drizzle'],
     黎明: ['fog', 'snow', 'clear', 'thunderstorm'],
   },
   grand_city: {
-    白天: ['clear', 'clear', 'drizzle', 'snow'],
-    黄昏: ['clear', 'drizzle', 'fog', 'snow'],
-    夜晚: ['clear', 'fog', 'snow', 'drizzle'],
-    黎明: ['clear', 'snow', 'fog', 'drizzle'],
+    白天: ['clear', 'breeze', 'clear', 'breeze', 'drizzle'],
+    黄昏: ['clear', 'breeze', 'clear', 'drizzle', 'fog'],
+    夜晚: ['clear', 'breeze', 'fog', 'snow', 'drizzle'],
+    黎明: ['clear', 'breeze', 'clear', 'fog', 'snow'],
   },
   dungeon: {
     白天: ['fog', 'thunderstorm', 'snow', 'drizzle'],
@@ -2007,21 +2317,46 @@ export function applyEliteAffixToMobStats(
   };
 }
 
+export interface QuestProgressContext {
+  sourceWorldId?: WorldId;
+}
+
 export function advanceQuestProgress(
   quest: ActiveQuestState | null,
   eventType: QuestType,
   amount = 1,
   breakthroughTier = 0,
-  worldId: WorldId = 'world1'
+  worldId: WorldId = 'world1',
+  context?: QuestProgressContext
 ): ActiveQuestState | null {
   if (!quest || quest.completed) return quest;
   const def = findQuestDefById(quest.questId, breakthroughTier, worldId);
-  if (!def || def.type !== eventType) return quest;
-  const nextProgress = Math.min(def.target, quest.progress + amount);
+  if (!def) return quest;
+
+  const matchPrimary = def.type === eventType;
+  const matchAlt = Boolean(def.altType && def.altTarget && def.altType === eventType);
+  if (!matchPrimary && !matchAlt) return quest;
+
+  // 破境试炼仅计入大世界（晨曦大陆 / 幻光王城 / 烈焰深渊）野外领主 BOSS，试炼之塔副本首领不计入突破
+  const isBreakthrough = Boolean(quest.isBreakthrough || def.isBreakthrough);
+  const sourceWorldId = context?.sourceWorldId ?? worldId;
+  if (isBreakthrough && eventType === 'kill_boss' && sourceWorldId === 'dungeon') {
+    return quest;
+  }
+
+  const nextProgress = matchPrimary ? Math.min(def.target, quest.progress + amount) : quest.progress;
+  const prevAlt = quest.altProgress ?? 0;
+  const nextAlt =
+    matchAlt && def.altTarget ? Math.min(def.altTarget, prevAlt + amount) : prevAlt;
+
+  const completed =
+    nextProgress >= def.target || Boolean(def.altTarget && nextAlt >= def.altTarget);
+
   return {
     ...quest,
     progress: nextProgress,
-    completed: nextProgress >= def.target,
+    ...(def.altTarget ? { altProgress: nextAlt } : {}),
+    completed,
   };
 }
 
@@ -2194,7 +2529,30 @@ export function sanitizeAccountData(raw: unknown, fallbackUid = 'guest', fallbac
                 : {}),
             }
           : undefined,
-      activeQuest: sd.activeQuest ?? null,
+      ...(sd.dailyCheckInsBackup && typeof sd.dailyCheckInsBackup === 'object'
+        ? { dailyCheckInsBackup: sanitizeDailyCheckInMap(sd.dailyCheckInsBackup) }
+        : {}),
+      activeQuest:
+        sd.activeQuest &&
+        typeof sd.activeQuest === 'object' &&
+        typeof sd.activeQuest.questId === 'string'
+          ? {
+              questId: sd.activeQuest.questId,
+              progress: Math.max(0, Math.floor(Number(sd.activeQuest.progress) || 0)),
+              ...(typeof sd.activeQuest.altProgress === 'number' &&
+              Number.isFinite(sd.activeQuest.altProgress)
+                ? { altProgress: Math.max(0, Math.floor(sd.activeQuest.altProgress)) }
+                : {}),
+              completed: Boolean(sd.activeQuest.completed),
+              ...(typeof sd.activeQuest.isBreakthrough === 'boolean'
+                ? { isBreakthrough: sd.activeQuest.isBreakthrough }
+                : {}),
+              ...(typeof sd.activeQuest.targetTier === 'number' &&
+              Number.isFinite(sd.activeQuest.targetTier)
+                ? { targetTier: Math.max(1, Math.floor(sd.activeQuest.targetTier)) }
+                : {}),
+            }
+          : null,
       completedQuestCount: typeof sd.completedQuestCount === 'number' ? sd.completedQuestCount : 0,
       time: typeof sd.time === 'number' ? sd.time : 0,
       updatedAt: typeof sd.updatedAt === 'number' ? sd.updatedAt : Date.now(),
@@ -2204,6 +2562,28 @@ export function sanitizeAccountData(raw: unknown, fallbackUid = 'guest', fallbac
   const t = obj.talents ?? ({} as Partial<TalentLevels>);
   const s = obj.settings ?? ({} as Partial<GameSettings>);
   const mode: PlayMode = obj.mode === 'online' ? 'online' : 'singleplayer';
+  const sanitizedSlots =
+    mode === 'online'
+      ? {
+          slot1: sanitizeSlot('slot1', obj.slots?.slot1 ?? obj.slots?.slot2 ?? obj.slots?.slot3),
+          slot2: null,
+          slot3: null,
+        }
+      : {
+          slot1: sanitizeSlot('slot1', obj.slots?.slot1),
+          slot2: sanitizeSlot('slot2', obj.slots?.slot2),
+          slot3: sanitizeSlot('slot3', obj.slots?.slot3),
+        };
+
+  let mergedDailyCheckIns: DailyCheckInMap =
+    mode === 'singleplayer' ? sanitizeDailyCheckInMap(obj.dailyCheckIns) : {};
+  if (mode === 'singleplayer') {
+    for (const sl of [sanitizedSlots.slot1, sanitizedSlots.slot2, sanitizedSlots.slot3]) {
+      if (sl?.dailyCheckInsBackup) {
+        mergedDailyCheckIns = mergeDailyCheckInMaps(mergedDailyCheckIns, sl.dailyCheckInsBackup);
+      }
+    }
+  }
 
   return {
     uid: typeof obj.uid === 'string' && obj.uid ? obj.uid.slice(0, 128) : fallbackUid,
@@ -2228,30 +2608,9 @@ export function sanitizeAccountData(raw: unknown, fallbackUid = 'guest', fallbac
     unlockedAchievements: Array.isArray(obj.unlockedAchievements)
       ? obj.unlockedAchievements.filter((x): x is string => typeof x === 'string').slice(0, 64)
       : [],
-    slots:
-      mode === 'online'
-        ? {
-            slot1: sanitizeSlot('slot1', obj.slots?.slot1 ?? obj.slots?.slot2 ?? obj.slots?.slot3),
-            slot2: null,
-            slot3: null,
-          }
-        : {
-            slot1: sanitizeSlot('slot1', obj.slots?.slot1),
-            slot2: sanitizeSlot('slot2', obj.slots?.slot2),
-            slot3: sanitizeSlot('slot3', obj.slots?.slot3),
-          },
-    settings: {
-      muted: Boolean(s.muted),
-      bgmEnabled: s.bgmEnabled === undefined ? true : Boolean(s.bgmEnabled),
-      sfxVolume:
-        typeof s.sfxVolume === 'number' && isFinite(s.sfxVolume)
-          ? Math.max(0, Math.min(1, s.sfxVolume))
-          : 0.75,
-      bgmVolume:
-        typeof s.bgmVolume === 'number' && isFinite(s.bgmVolume)
-          ? Math.max(0, Math.min(1, s.bgmVolume))
-          : 0.35,
-    },
+    dailyCheckIns: mergedDailyCheckIns,
+    slots: sanitizedSlots,
+    settings: sanitizeGameSettings(s),
   };
 }
 
@@ -2300,36 +2659,93 @@ export function computeJoystickVector(
   };
 }
 
+export interface AutoAimTarget {
+  x: number;
+  y: number;
+  hp?: number;
+  maxHp?: number;
+  isElite?: boolean;
+  isBoss?: boolean;
+}
+
+function isBetterAutoAimCandidate(
+  cand: { target: AutoAimTarget; dSq: number; isBoss: boolean },
+  best: { target: AutoAimTarget; dSq: number; isBoss: boolean } | null,
+  priority: TargetPriority
+): boolean {
+  if (!best) return true;
+  if (priority === 'boss_first') {
+    if (cand.isBoss !== best.isBoss) return cand.isBoss;
+    return cand.dSq < best.dSq;
+  }
+  if (priority === 'elite_first') {
+    const cTier = cand.target.isElite ? 2 : cand.isBoss ? 1 : 0;
+    const bTier = best.target.isElite ? 2 : best.isBoss ? 1 : 0;
+    if (cTier !== bTier) return cTier > bTier;
+    return cand.dSq < best.dSq;
+  }
+  if (priority === 'lowest_hp_pct') {
+    const cPct =
+      typeof cand.target.hp === 'number' && typeof cand.target.maxHp === 'number' && cand.target.maxHp > 0
+        ? cand.target.hp / cand.target.maxHp
+        : 1;
+    const bPct =
+      typeof best.target.hp === 'number' && typeof best.target.maxHp === 'number' && best.target.maxHp > 0
+        ? best.target.hp / best.target.maxHp
+        : 1;
+    if (Math.abs(cPct - bPct) > 1e-4) return cPct < bPct;
+    return cand.dSq < best.dSq;
+  }
+  if (priority === 'lowest_hp') {
+    const cHp = typeof cand.target.hp === 'number' ? cand.target.hp : Number.MAX_SAFE_INTEGER;
+    const bHp = typeof best.target.hp === 'number' ? best.target.hp : Number.MAX_SAFE_INTEGER;
+    if (cHp !== bHp) return cHp < bHp;
+    return cand.dSq < best.dSq;
+  }
+  return cand.dSq < best.dSq;
+}
+
 export function computeAutoAimAngle(
   px: number,
   py: number,
   fallbackAngle: number,
   maxRange: number,
-  targets: readonly { x: number; y: number }[],
-  extraTarget?: { x: number; y: number } | null
+  targets: readonly AutoAimTarget[],
+  extraTarget?: AutoAimTarget | null,
+  priority: TargetPriority = 'nearest'
 ): number {
-  let bestDistSq = maxRange * maxRange;
-  let bestTarget: { x: number; y: number } | null = null;
+  const maxRangeSq = maxRange * maxRange;
+  let best: { target: AutoAimTarget; dSq: number; isBoss: boolean } | null = null;
+
   for (let i = 0; i < targets.length; i++) {
     const t = targets[i];
     const dx = t.x - px;
     const dy = t.y - py;
     const dSq = dx * dx + dy * dy;
-    if (dSq > 0 && dSq <= bestDistSq) {
-      bestDistSq = dSq;
-      bestTarget = t;
+    if (dSq > 0 && dSq <= maxRangeSq) {
+      const cand = { target: t, dSq, isBoss: Boolean(t.isBoss) };
+      if (isBetterAutoAimCandidate(cand, best, priority)) {
+        best = cand;
+      }
     }
   }
   if (extraTarget) {
     const dx = extraTarget.x - px;
     const dy = extraTarget.y - py;
     const dSq = dx * dx + dy * dy;
-    if (dSq > 0 && dSq <= bestDistSq) {
-      bestTarget = extraTarget;
+    if (dSq > 0 && dSq <= maxRangeSq) {
+      const cand = {
+        target: extraTarget,
+        dSq,
+        isBoss: extraTarget.isBoss ?? true,
+      };
+      if (isBetterAutoAimCandidate(cand, best, priority)) {
+        best = cand;
+      }
     }
   }
-  if (!bestTarget) return fallbackAngle;
-  return Math.atan2(bestTarget.y - py, bestTarget.x - px);
+  if (!best) return fallbackAngle;
+  return Math.atan2(best.target.y - py, best.target.x - px);
 }
 
 // ---- 连击震屏与边缘脉冲反馈 ----
@@ -2534,4 +2950,596 @@ export function canSpawnMobAtPosition(
   }
   return { ok: true, chunkCount };
 }
+
+// ---- 单机每日签到系统（每 24 小时可领取一次，仅限单机且各世界独立计算） ----
+
+export const DAILY_CHECKIN_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+export const SINGLEPLAYER_CHECKIN_WORLDS: readonly SingleplayerCheckInWorldId[] = [
+  'world1',
+  'grand_city',
+  'world2',
+];
+
+export function isCheckInSupportedWorld(
+  worldId: WorldId
+): worldId is SingleplayerCheckInWorldId {
+  return worldId === 'world1' || worldId === 'world2' || worldId === 'grand_city';
+}
+
+const CHECKIN_REWARD_KINDS = new Set<DailyCheckInRewardKind>([
+  'gold',
+  'potion',
+  'soulstone',
+  'material',
+  'skillbook',
+  'gear',
+]);
+
+export function sanitizeDailyCheckInMap(raw: unknown): DailyCheckInMap {
+  const result: DailyCheckInMap = {};
+  if (!raw || typeof raw !== 'object') return result;
+  const obj = raw as Record<string, unknown>;
+  for (const wid of SINGLEPLAYER_CHECKIN_WORLDS) {
+    const rec = obj[wid];
+    if (!rec || typeof rec !== 'object') continue;
+    const r = rec as Partial<DailyCheckInRecord>;
+    const lastClaimedAt =
+      typeof r.lastClaimedAt === 'number' && Number.isFinite(r.lastClaimedAt) && r.lastClaimedAt > 0
+        ? Math.floor(r.lastClaimedAt)
+        : 0;
+    const streakCount =
+      typeof r.streakCount === 'number' && Number.isFinite(r.streakCount) && r.streakCount >= 0
+        ? Math.floor(r.streakCount)
+        : 0;
+    if (lastClaimedAt <= 0 && streakCount <= 0) continue;
+    const cleanRec: DailyCheckInRecord = {
+      lastClaimedAt,
+      streakCount,
+    };
+    if (r.lastRewardKind && CHECKIN_REWARD_KINDS.has(r.lastRewardKind)) {
+      cleanRec.lastRewardKind = r.lastRewardKind;
+    }
+    if (typeof r.lastRewardAmount === 'number' && Number.isFinite(r.lastRewardAmount) && r.lastRewardAmount > 0) {
+      cleanRec.lastRewardAmount = Math.floor(r.lastRewardAmount);
+    }
+    if (typeof r.lastRewardLabel === 'string' && r.lastRewardLabel.trim()) {
+      cleanRec.lastRewardLabel = r.lastRewardLabel.trim().slice(0, 48);
+    }
+    result[wid] = cleanRec;
+  }
+  return result;
+}
+
+export function mergeDailyCheckInMaps(
+  a?: DailyCheckInMap,
+  b?: DailyCheckInMap
+): DailyCheckInMap {
+  const cleanA = sanitizeDailyCheckInMap(a);
+  const cleanB = sanitizeDailyCheckInMap(b);
+  const merged: DailyCheckInMap = {};
+  for (const wid of SINGLEPLAYER_CHECKIN_WORLDS) {
+    const ra = cleanA[wid];
+    const rb = cleanB[wid];
+    if (!ra && !rb) continue;
+    if (!ra) {
+      merged[wid] = rb;
+      continue;
+    }
+    if (!rb) {
+      merged[wid] = ra;
+      continue;
+    }
+    const newer = rb.lastClaimedAt >= ra.lastClaimedAt ? rb : ra;
+    merged[wid] = {
+      lastClaimedAt: Math.max(ra.lastClaimedAt, rb.lastClaimedAt),
+      streakCount: Math.max(ra.streakCount, rb.streakCount),
+      ...(newer.lastRewardKind ? { lastRewardKind: newer.lastRewardKind } : {}),
+      ...(newer.lastRewardAmount ? { lastRewardAmount: newer.lastRewardAmount } : {}),
+      ...(newer.lastRewardLabel ? { lastRewardLabel: newer.lastRewardLabel } : {}),
+    };
+  }
+  return merged;
+}
+
+export interface DailyCheckInStatus {
+  supported: boolean;
+  reason?: string;
+  canClaim: boolean;
+  remainingMs: number;
+  nextClaimAt: number;
+  streakCount: number;
+  lastClaimedAt: number;
+  lastRewardKind?: DailyCheckInRewardKind;
+  lastRewardAmount?: number;
+  lastRewardLabel?: string;
+}
+
+export function getDailyCheckInStatus(
+  account: Pick<AccountData, 'dailyCheckIns'>,
+  playMode: PlayMode,
+  worldId: WorldId,
+  now = Date.now()
+): DailyCheckInStatus {
+  if (playMode !== 'singleplayer') {
+    return {
+      supported: false,
+      reason: '每日签到仅限单机模式使用',
+      canClaim: false,
+      remainingMs: 0,
+      nextClaimAt: 0,
+      streakCount: 0,
+      lastClaimedAt: 0,
+    };
+  }
+  if (!isCheckInSupportedWorld(worldId)) {
+    return {
+      supported: false,
+      reason: '试炼之塔副本内不可签到，请返回主世界后再签到',
+      canClaim: false,
+      remainingMs: 0,
+      nextClaimAt: 0,
+      streakCount: 0,
+      lastClaimedAt: 0,
+    };
+  }
+
+  const record = account.dailyCheckIns?.[worldId];
+  const lastClaimedAt = record?.lastClaimedAt ?? 0;
+  const streakCount = record?.streakCount ?? 0;
+  if (lastClaimedAt <= 0) {
+    return {
+      supported: true,
+      canClaim: true,
+      remainingMs: 0,
+      nextClaimAt: now,
+      streakCount,
+      lastClaimedAt: 0,
+    };
+  }
+
+  const elapsed = Math.max(0, now - lastClaimedAt);
+  const remainingMs = Math.max(0, DAILY_CHECKIN_COOLDOWN_MS - elapsed);
+  const canClaim = remainingMs === 0;
+  return {
+    supported: true,
+    canClaim,
+    remainingMs,
+    nextClaimAt: lastClaimedAt + DAILY_CHECKIN_COOLDOWN_MS,
+    streakCount,
+    lastClaimedAt,
+    lastRewardKind: record?.lastRewardKind,
+    lastRewardAmount: record?.lastRewardAmount,
+    lastRewardLabel: record?.lastRewardLabel,
+  };
+}
+
+export function formatCheckInCooldown(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+}
+
+export interface DailyCheckInDayPlan {
+  day: number; // 1..7
+  kind: DailyCheckInRewardKind;
+  icon: string;
+  title: string;
+  amount: number;
+  materialId?: MaterialId;
+  rarity?: GearRarity;
+  label: string;
+}
+
+export function getDailyCheckInPlanForDay(
+  worldId: SingleplayerCheckInWorldId,
+  dayIndexZeroBased: number
+): DailyCheckInDayPlan {
+  const idx = ((Math.floor(dayIndexZeroBased) % 7) + 7) % 7;
+  const goldScale = worldId === 'world2' ? 140 : worldId === 'grand_city' ? 100 : 75;
+  switch (idx) {
+    case 0:
+      return {
+        day: 1,
+        kind: 'gold',
+        icon: '🪙',
+        title: '旅途金币袋',
+        amount: goldScale,
+        label: `${goldScale} 金币`,
+      };
+    case 1:
+      return {
+        day: 2,
+        kind: 'potion',
+        icon: '🧪',
+        title: '治疗药水',
+        amount: 2,
+        label: '生命药水 ×2',
+      };
+    case 2: {
+      const stones = worldId === 'world2' ? 3 : 2;
+      return {
+        day: 3,
+        kind: 'soulstone',
+        icon: '💠',
+        title: '灵魂石结晶',
+        amount: stones,
+        label: `灵魂石 ×${stones}`,
+      };
+    }
+    case 3: {
+      const matId: MaterialId = worldId === 'world2' ? 'mythril_ore' : 'silver_ore';
+      const matDef = MATERIAL_MAP[matId];
+      return {
+        day: 4,
+        kind: 'material',
+        icon: matDef.icon,
+        title: matDef.name,
+        amount: 3,
+        materialId: matId,
+        label: `${matDef.name} ×3`,
+      };
+    }
+    case 4: {
+      const matId: MaterialId = worldId === 'world2' ? 'ember_core' : 'magic_crystal';
+      const matDef = MATERIAL_MAP[matId];
+      return {
+        day: 5,
+        kind: 'material',
+        icon: matDef.icon,
+        title: matDef.name,
+        amount: 2,
+        materialId: matId,
+        label: `${matDef.name} ×2`,
+      };
+    }
+    case 5:
+      return {
+        day: 6,
+        kind: 'skillbook',
+        icon: '📘',
+        title: '职业秘籍',
+        amount: 1,
+        rarity: 'rare',
+        label: '稀有技能书 ×1',
+      };
+    case 6:
+    default:
+      return {
+        day: 7,
+        kind: 'gear',
+        icon: '🎁',
+        title: '七日神佑宝箱',
+        amount: 1,
+        rarity: 'epic',
+        label: '史诗适性装备 ×1',
+      };
+  }
+}
+
+export function getDailyCheckInCyclePlans(
+  worldId: SingleplayerCheckInWorldId
+): DailyCheckInDayPlan[] {
+  return [0, 1, 2, 3, 4, 5, 6].map((idx) => getDailyCheckInPlanForDay(worldId, idx));
+}
+
+export interface DailyCheckInReward {
+  day: number;
+  kind: DailyCheckInRewardKind;
+  amount: number;
+  label: string;
+  materialId?: MaterialId;
+  rarity?: GearRarity;
+  expLevels: number;
+}
+
+export function rollDailyCheckInReward(
+  worldId: SingleplayerCheckInWorldId,
+  streakCount: number,
+  currentPotions: number,
+  potionCap: number
+): DailyCheckInReward {
+  const plan = getDailyCheckInPlanForDay(worldId, streakCount);
+  if (plan.kind === 'potion' && currentPotions >= potionCap) {
+    const fallbackGold = worldId === 'world2' ? 120 : worldId === 'grand_city' ? 90 : 70;
+    return {
+      day: plan.day,
+      kind: 'gold',
+      amount: fallbackGold,
+      label: `${fallbackGold} 金币（药水已满折算）`,
+      expLevels: 1,
+    };
+  }
+  return {
+    day: plan.day,
+    kind: plan.kind,
+    amount: plan.amount,
+    label: plan.label,
+    ...(plan.materialId ? { materialId: plan.materialId } : {}),
+    ...(plan.rarity ? { rarity: plan.rarity } : {}),
+    expLevels: 1,
+  };
+}
+
+export type ClaimDailyCheckInResult =
+  | {
+      ok: true;
+      worldId: SingleplayerCheckInWorldId;
+      nextAccount: AccountData;
+      reward: DailyCheckInReward;
+      record: DailyCheckInRecord;
+    }
+  | {
+      ok: false;
+      reason: string;
+      remainingMs: number;
+    };
+
+export function claimDailyCheckInForAccount(opts: {
+  account: AccountData;
+  playMode: PlayMode;
+  worldId: WorldId;
+  currentPotions: number;
+  potionCap: number;
+  now?: number;
+  rng?: () => number;
+}): ClaimDailyCheckInResult {
+  const now = opts.now ?? Date.now();
+  const status = getDailyCheckInStatus(opts.account, opts.playMode, opts.worldId, now);
+  if (!status.supported || !isCheckInSupportedWorld(opts.worldId)) {
+    return {
+      ok: false,
+      reason: status.reason ?? '当前环境不支持每日签到',
+      remainingMs: 0,
+    };
+  }
+  if (!status.canClaim) {
+    return {
+      ok: false,
+      reason: `今日已在该世界签到，请等待 ${formatCheckInCooldown(status.remainingMs)} 后再试`,
+      remainingMs: status.remainingMs,
+    };
+  }
+
+  const nextStreak = status.streakCount + 1;
+  const reward = rollDailyCheckInReward(
+    opts.worldId,
+    status.streakCount,
+    opts.currentPotions,
+    opts.potionCap
+  );
+  const record: DailyCheckInRecord = {
+    lastClaimedAt: now,
+    streakCount: nextStreak,
+    lastRewardKind: reward.kind,
+    lastRewardAmount: reward.amount,
+    lastRewardLabel: reward.label,
+  };
+  const nextDailyCheckIns: DailyCheckInMap = {
+    ...(opts.account.dailyCheckIns ?? {}),
+    [opts.worldId]: record,
+  };
+
+  return {
+    ok: true,
+    worldId: opts.worldId,
+    nextAccount: {
+      ...opts.account,
+      ...(reward.kind === 'soulstone'
+        ? { soulStones: (opts.account.soulStones ?? 0) + reward.amount }
+        : {}),
+      dailyCheckIns: nextDailyCheckIns,
+    },
+    reward,
+    record,
+  };
+}
+
+export interface DropPhysicsState {
+  x: number;
+  y: number;
+  vx?: number;
+  vy?: number;
+  z?: number;
+  vz?: number;
+  settled?: boolean;
+  bounceCount?: number;
+  spawnAge?: number;
+  landPulse?: number;
+}
+
+export const DROP_GRAVITY = 680;
+export const DROP_BOUNCE_RESTITUTION = 0.48;
+export const DROP_MAGNET_DELAY = 0.34;
+
+export function stepDropBouncePhysics(
+  d: DropPhysicsState,
+  dt: number,
+  canMoveTo?: (nx: number, ny: number) => boolean
+): { bounced: boolean; impactPower: number } {
+  const safeDt = Math.max(0, Math.min(0.05, dt));
+  d.spawnAge = (d.spawnAge ?? 0) + safeDt;
+  d.landPulse = Math.max(0, (d.landPulse ?? 0) - safeDt * 4.5);
+
+  if (d.settled) {
+    return { bounced: false, impactPower: 0 };
+  }
+
+  const vx = d.vx ?? 0;
+  const vy = d.vy ?? 0;
+  if (vx !== 0 || vy !== 0) {
+    const nx = d.x + vx * safeDt;
+    const ny = d.y + vy * safeDt;
+    if (!canMoveTo || canMoveTo(nx, ny)) {
+      d.x = nx;
+      d.y = ny;
+    } else {
+      const canX = canMoveTo(nx, d.y);
+      const canY = canMoveTo(d.x, ny);
+      if (canX) {
+        d.x = nx;
+        d.vy = -vy * 0.35;
+      } else if (canY) {
+        d.y = ny;
+        d.vx = -vx * 0.35;
+      } else {
+        d.vx = -vx * 0.3;
+        d.vy = -vy * 0.3;
+      }
+    }
+  }
+
+  const airDrag = Math.max(0, 1 - safeDt * 1.45);
+  d.vx = (d.vx ?? 0) * airDrag;
+  d.vy = (d.vy ?? 0) * airDrag;
+
+  let vz = (d.vz ?? 0) - DROP_GRAVITY * safeDt;
+  let z = (d.z ?? 0) + vz * safeDt;
+
+  if (z <= 0) {
+    const impactSpeed = Math.abs(vz);
+    z = 0;
+    const bounces = d.bounceCount ?? 0;
+    if (impactSpeed > 46 && bounces < 3) {
+      vz = impactSpeed * DROP_BOUNCE_RESTITUTION;
+      d.bounceCount = bounces + 1;
+      d.vx = (d.vx ?? 0) * 0.58;
+      d.vy = (d.vy ?? 0) * 0.58;
+      const power = Math.min(1, impactSpeed / 220);
+      d.landPulse = power;
+      d.z = z;
+      d.vz = vz;
+      return { bounced: true, impactPower: power };
+    }
+    d.z = 0;
+    d.vz = 0;
+    d.vx = 0;
+    d.vy = 0;
+    d.settled = true;
+    d.landPulse = Math.max(d.landPulse ?? 0, 0.55);
+    return { bounced: true, impactPower: 0.4 };
+  }
+
+  d.z = z;
+  d.vz = vz;
+  return { bounced: false, impactPower: 0 };
+}
+
+export interface DropVisualProfile {
+  color: string;
+  coreColor: string;
+  beamHeight: number;
+  beamWidth: number;
+  ringRadius: number;
+  burstCount: number;
+  initialVzMin: number;
+  initialVzMax: number;
+  scatterMin: number;
+  scatterMax: number;
+  hasLightBeam: boolean;
+  hasOrbitSparkles: boolean;
+}
+
+export function getDropVisualProfile(
+  kind: 'gold' | 'potion' | 'gear' | 'soulstone' | 'material' | 'skillbook',
+  rarity?: GearRarity
+): DropVisualProfile {
+  if (kind === 'gold') {
+    return {
+      color: '#fbbf24',
+      coreColor: '#fef9c3',
+      beamHeight: 0,
+      beamWidth: 0,
+      ringRadius: 20,
+      burstCount: 6,
+      initialVzMin: 155,
+      initialVzMax: 208,
+      scatterMin: 34,
+      scatterMax: 68,
+      hasLightBeam: false,
+      hasOrbitSparkles: false,
+    };
+  }
+  if (kind === 'potion') {
+    return {
+      color: '#22c55e',
+      coreColor: '#dcfce7',
+      beamHeight: 0,
+      beamWidth: 0,
+      ringRadius: 22,
+      burstCount: 6,
+      initialVzMin: 170,
+      initialVzMax: 215,
+      scatterMin: 36,
+      scatterMax: 70,
+      hasLightBeam: false,
+      hasOrbitSparkles: false,
+    };
+  }
+  if (kind === 'soulstone') {
+    return {
+      color: '#38bdf8',
+      coreColor: '#e0f2fe',
+      beamHeight: 54,
+      beamWidth: 12,
+      ringRadius: 38,
+      burstCount: 12,
+      initialVzMin: 210,
+      initialVzMax: 255,
+      scatterMin: 42,
+      scatterMax: 78,
+      hasLightBeam: true,
+      hasOrbitSparkles: true,
+    };
+  }
+  const r: GearRarity = rarity ?? (kind === 'gear' ? 'rare' : 'common');
+  const baseColor = RARITY_META[r]?.color ?? '#38bdf8';
+
+  if (kind === 'material') {
+    const isHigh = r === 'legendary' || r === 'epic';
+    const isRare = r === 'rare';
+    return {
+      color: baseColor,
+      coreColor: '#f8fafc',
+      beamHeight: isHigh ? 44 : isRare ? 30 : 0,
+      beamWidth: isHigh ? 10 : isRare ? 7 : 0,
+      ringRadius: isHigh ? 32 : 24,
+      burstCount: isHigh ? 10 : 7,
+      initialVzMin: 175,
+      initialVzMax: 225,
+      scatterMin: 38,
+      scatterMax: 74,
+      hasLightBeam: isHigh || isRare,
+      hasOrbitSparkles: isHigh,
+    };
+  }
+
+  // gear or skillbook
+  const beamMap: Record<GearRarity, { h: number; w: number; ring: number; burst: number }> = {
+    common: { h: 28, w: 6, ring: 28, burst: 8 },
+    rare: { h: 48, w: 10, ring: 36, burst: 11 },
+    epic: { h: 62, w: 13, ring: 42, burst: 14 },
+    legendary: { h: 76, w: 16, ring: 50, burst: 18 },
+  };
+  const cfg = beamMap[r];
+  return {
+    color: baseColor,
+    coreColor: '#fffbeb',
+    beamHeight: cfg.h,
+    beamWidth: cfg.w,
+    ringRadius: cfg.ring,
+    burstCount: cfg.burst,
+    initialVzMin: 210,
+    initialVzMax: 265,
+    scatterMin: 46,
+    scatterMax: 86,
+    hasLightBeam: true,
+    hasOrbitSparkles: r === 'epic' || r === 'legendary' || r === 'rare',
+  };
+}
+
+
 

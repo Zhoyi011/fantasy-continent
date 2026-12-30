@@ -21,11 +21,21 @@
     touch-action: none;
     background-color: #070b10;
     color: #e2e8f0;
-    font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, "Noto Sans CJK SC", "Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif;
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  button:focus-visible,
+  a[href]:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role="button"]:focus-visible {
+    outline: 2px solid rgba(251, 191, 36, 0.9);
+    outline-offset: 2px;
   }
 }
 
@@ -44,6 +54,17 @@
 .game-scroll textarea,
 .game-scroll a {
   touch-action: pan-y manipulation;
+}
+
+.game-scroll-x {
+  touch-action: pan-x;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.game-scroll-x button,
+.game-scroll-x a {
+  touch-action: pan-x manipulation;
 }
 
 .game-scroll::-webkit-scrollbar {
@@ -91,6 +112,34 @@
   overflow: hidden;
   min-height: 0;
   max-height: calc(100dvh - max(24px, var(--sat)) - max(24px, var(--sab)));
+}
+
+/* Height-aware two-column modal split: avoid locking sub-panes on short landscape phones (<440px tall) */
+.modal-split-grid {
+  overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+@media (min-width: 640px) and (min-height: 440px) {
+  .modal-split-grid {
+    overflow: hidden;
+    touch-action: auto;
+  }
+
+  .modal-split-pane {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .modal-split-scroll {
+    min-height: 0;
+    overflow-y: auto;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
 }
 
 @media (min-width: 640px) {
@@ -158,6 +207,19 @@
   }
   .landscape-compact-menu-primary {
     grid-column: span 2 / span 2;
+  }
+  .landscape-recommend-card {
+    max-width: 540px;
+    margin-top: 0.45rem !important;
+    padding: 0.5rem 0.75rem !important;
+  }
+  .safe-hud-tl {
+    top: max(8px, var(--sat));
+    left: max(10px, var(--sal));
+  }
+  .safe-hud-tr {
+    top: max(8px, var(--sat));
+    right: max(10px, var(--sar));
   }
 }
 

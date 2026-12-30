@@ -81,11 +81,27 @@ export function DungeonModal({
   const frontierFloor =
     inDungeon && dungeonCleared && currentFloor ? currentFloor + 1 : maxUnlockedFloor;
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-2 sm:p-4 safe-inset-pad">
+    <div
+      className="modal-backdrop bg-black/75 z-40"
+      role="dialog"
+      aria-modal="true"
+      aria-label="试炼之塔"
+    >
       <div
         data-testid="dungeon-modal"
-        className="w-full max-w-4xl max-h-[92vh] flex flex-col bg-[#101824] border-2 border-amber-400/55 rounded-xl shadow-2xl overflow-hidden"
+        className="modal-shell max-w-4xl bg-[#101824] border-2 border-amber-400/55 rounded-xl shadow-2xl"
       >
         {/* Header */}
         <div className="px-4 py-3 sm:px-5 sm:py-4 bg-gradient-to-r from-[#1c2334] via-[#172133] to-[#1a1829] border-b border-amber-400/25 flex items-center justify-between gap-3 shrink-0">

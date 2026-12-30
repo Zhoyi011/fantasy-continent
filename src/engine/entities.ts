@@ -151,6 +151,10 @@ export interface PlayerEntity {
   attackCd: number;
   swing: number;
   swingTotal: number;
+  comboStep?: number;
+  comboSwingTimer?: number;
+  swingDir?: 1 | -1;
+  swingKind?: 'basic' | 'skill';
   skillQCd: number;
   skillECd: number;
   skillCds: [number, number, number, number];
@@ -300,6 +304,14 @@ export interface BossEntity {
 export interface DropEntity {
   x: number;
   y: number;
+  vx?: number;
+  vy?: number;
+  z?: number;
+  vz?: number;
+  settled?: boolean;
+  bounceCount?: number;
+  spawnAge?: number;
+  landPulse?: number;
   kind: 'gold' | 'potion' | 'gear' | 'soulstone' | 'material' | 'skillbook';
   amount: number;
   gearItem?: GearItem;
@@ -320,6 +332,7 @@ export interface ProjectileEntity {
   team: 'player' | 'mob';
   color: string;
   explosive?: boolean;
+  explodeRadius?: number;
   freezeSec?: number;
   lifestealRatio?: number;
   stunSec?: number;
@@ -327,13 +340,14 @@ export interface ProjectileEntity {
   hitSet?: Set<object>;
   shape?: 'orb' | 'trident' | 'crescent';
   isFire?: boolean;
+  visualOnly?: boolean;
   trail: { x: number; y: number; life: number }[];
   trailCursor?: number;
 }
 
 export interface ParticleEntity {
   ring?: boolean;
-  kind?: 'dot' | 'ring' | 'slash' | 'shard' | 'rune';
+  kind?: 'dot' | 'ring' | 'slash' | 'shard' | 'rune' | 'beam' | 'bolt' | 'dome';
   x: number;
   y: number;
   vx?: number;
@@ -349,6 +363,17 @@ export interface ParticleEntity {
   maxLife: number;
   color: string;
   drag?: number;
+}
+
+export interface VfxLightFlash {
+  x: number;
+  y: number;
+  color: number;
+  intensity: number;
+  radius: number;
+  life: number;
+  maxLife: number;
+  height?: number;
 }
 
 export interface FloaterEntity {
@@ -459,16 +484,31 @@ export interface RemotePlayerEntity {
   y: number;
   targetX: number;
   targetY: number;
+  targetVelX: number;
+  targetVelY: number;
+  lastNetAt: number;
+  moveGraceTimer: number;
   facingAng: number;
   targetFacingAng: number;
   hp: number;
   maxHp: number;
   hpRatio: number;
+  shieldHp?: number;
+  shieldTimer?: number;
   isAttacking: boolean;
+  lastAttackSeq?: number;
+  wasAttacking: boolean;
+  comboStep?: number;
+  swingDir?: 1 | -1;
+  swingKind?: 'basic' | 'skill';
   moving: boolean;
   walkPhase: number;
   swing: number;
   swingTotal: number;
+  cloak?: number;
+  dashTime?: number;
+  hurtFlash?: number;
+  invuln?: number;
   inParty: boolean;
   isFriend: boolean;
 }

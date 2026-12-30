@@ -1,5 +1,26 @@
-import { CLASS_DEFS, ELITE_AFFIX_DEFS, MATERIAL_MAP, RARITY_META, WORLD_META } from '../game/rules';
-import type { ActiveQuestState, FriendEntry, TimeOfDayInfo, WeatherInfo, WorldId } from '../game/types';
+import {
+  computeEffectiveWeatherVisuals,
+  computeSunLightingState,
+  createWeatherSystemState,
+  getRenderQualityBudget,
+} from '../game/graphics';
+import { CLASS_DEFS, DEFAULT_SETTINGS, ELITE_AFFIX_DEFS, getDropVisualProfile, MATERIAL_MAP, RARITY_META, WORLD_META } from '../game/rules';
+import type {
+  ActiveQuestState,
+  EffectiveWeatherVisuals,
+  FriendEntry,
+  RenderQualityBudget,
+  SunLightingState,
+  TimeOfDayInfo,
+  WeatherInfo,
+  WorldId,
+} from '../game/types';
+import {
+  drawMonsterSprite,
+  formatHpCompact,
+  getMobNameplateMetrics,
+  getMonsterSpriteScale,
+} from './mobArt';
 import type {
   AfterimageEntity,
   AltarEntity,
@@ -59,6 +80,9 @@ export interface RenderState {
   floaters: FloaterEntity[];
   timeOfDay: TimeOfDayInfo;
   weather?: WeatherInfo;
+  weatherVisuals?: EffectiveWeatherVisuals;
+  sun?: SunLightingState;
+  quality?: RenderQualityBudget;
   lightningFlash?: number;
   comboCount?: number;
   comboVignettePulse?: number;
@@ -636,6 +660,230 @@ function ensureTerrainViewportBuffer(
   return { buf: bufs[activeTerrainBufIdx], ivw, ivh };
 }
 
+function drawDirectionalGroundShadow(
+  ctx: CanvasRenderingContext2D,
+  sx: number,
+  sy: number,
+  baseRx: number,
+  baseRy: number,
+  heightPx: number,
+  quality: RenderQualityBudget,
+  sun: SunLightingState,
+  weatherShadowAtten: number
+): void {
+  if (quality.shadowQuality === 'off') return;
+
+  const [sr, sg, sb] = sun.shadowTintRgb;
+  const atten = clamp(weatherShadowAtten, 0.25, 1);
+
+  if (quality.shadowQuality === 'blob') {
+    const alpha = clamp(0.32 * atten, 0.1, 0.42);
+    ctx.fillStyle = `rgba(${sr},${sg},${sb},${alpha.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy, baseRx, baseRy, 0, 0, TAU);
+    ctx.fill();
+    return;
+  }
+
+  const lightPresence = 0.35 + 0.65 * sun.directLightStrength;
+  const castLen =
+    heightPx * sun.shadowLengthMult * quality.shadowLengthScale * lightPresence;
+  const dirAng = Math.atan2(sun.shadowDirY, sun.shadowDirX);
+  const cx = sx + sun.shadowDirX * castLen * 0.46;
+  const cy = sy + sun.shadowDirY * castLen * 0.32;
+  const majorRx = Math.max(baseRx, baseRx * 0.68 + castLen * 0.48);
+  const minorRy = Math.max(baseRy * 0.88, Math.min(baseRx * 0.92, heightPx * 0.17));
+  const baseAlpha = clamp(sun.shadowAlpha * atten, 0.1, 0.44);
+
+  if (quality.softShadows) {
+    ctx.fillStyle = `rgba(${sr},${sg},${sb},${(baseAlpha * 0.42).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, majorRx * 1.24, minorRy * 1.24, dirAng, 0, TAU);
+    ctx.fill();
+  }
+
+  ctx.fillStyle = `rgba(${sr},${sg},${sb},${(baseAlpha * 0.78).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, majorRx, minorRy, dirAng, 0, TAU);
+  ctx.fill();
+
+  // Crisp contact anchor under feet/trunk
+  ctx.fillStyle = `rgba(${sr},${sg},${sb},${clamp(baseAlpha * 1.05, 0.14, 0.46).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.ellipse(sx, sy, baseRx * 0.88, baseRy * 0.88, 0, 0, TAU);
+  ctx.fill();
+}
+
+function renderGroundShadowsPass(
+  ctx: CanvasRenderingContext2D,
+  state: RenderState,
+  cx: number,
+  cy: number,
+  entCount: number,
+  quality: RenderQualityBudget,
+  sun: SunLightingState,
+  weatherVisuals: EffectiveWeatherVisuals
+): void {
+  if (quality.shadowQuality === 'off') return;
+  const { vw, vh, world } = state;
+  const atten = weatherVisuals.shadowAttenuation;
+
+  for (let i = 0; i < world.chests.length; i++) {
+    const c = world.chests[i];
+    const sx = c.x - cx;
+    const sy = c.y - cy;
+    if (sx < -70 || sy < -70 || sx > vw + 70 || sy > vh + 70) continue;
+    drawDirectionalGroundShadow(ctx, sx, sy + 11, 14, 5.5, 18, quality, sun, atten);
+  }
+
+  for (let i = 0; i < world.torches.length; i++) {
+    const t = world.torches[i];
+    const sx = t.x - cx;
+    const sy = t.y - cy;
+    if (sx < -60 || sy < -60 || sx > vw + 60 || sy > vh + 60) continue;
+    drawDirectionalGroundShadow(ctx, sx, sy + 10, 8.5, 3.8, 22, quality, sun, atten);
+  }
+
+  for (let i = 0; i < world.signposts.length; i++) {
+    const sp = world.signposts[i];
+    const sx = sp.x - cx;
+    const sy = sp.y - cy;
+    if (sx < -90 || sy < -90 || sx > vw + 90 || sy > vh + 90) continue;
+    drawDirectionalGroundShadow(ctx, sx, sy + 12, 10, 4, 24, quality, sun, atten);
+  }
+
+  const onMap = (e: { x: number; y: number }, padR = 90) =>
+    e.x > -500 &&
+    e.y > -500 &&
+    e.x - cx > -padR &&
+    e.y - cy > -padR &&
+    e.x - cx < vw + padR &&
+    e.y - cy < vh + padR;
+
+  const npcs = [
+    world.merchant,
+    world.elder,
+    world.awakening,
+    world.blacksmith,
+    world.armorer,
+    world.upgrader,
+  ];
+  for (let i = 0; i < npcs.length; i++) {
+    const npc = npcs[i];
+    if (!onMap(npc)) continue;
+    drawDirectionalGroundShadow(
+      ctx,
+      npc.x - cx,
+      npc.y - cy + 12.5,
+      13.5,
+      5.0,
+      26,
+      quality,
+      sun,
+      atten
+    );
+  }
+  if (world.socialBoard && onMap(world.socialBoard, 76)) {
+    drawDirectionalGroundShadow(
+      ctx,
+      world.socialBoard.x - cx,
+      world.socialBoard.y - cy + 11,
+      14,
+      4.5,
+      24,
+      quality,
+      sun,
+      atten
+    );
+  }
+
+  for (let i = 0; i < entCount; i++) {
+    const e = renderEntPool[i];
+    if (e.kind === 'deco') {
+      const dc = e.obj as DecoEntity;
+      if (dc.kind === 'tree') {
+        drawDirectionalGroundShadow(
+          ctx,
+          dc.x - cx,
+          dc.y - cy + 8,
+          15.5,
+          6.8,
+          38,
+          quality,
+          sun,
+          atten
+        );
+      } else if (quality.dynamicShadows) {
+        drawDirectionalGroundShadow(
+          ctx,
+          dc.x - cx,
+          dc.y - cy + 9,
+          13,
+          5.2,
+          15,
+          quality,
+          sun,
+          atten * 0.72
+        );
+      }
+    } else if (e.kind === 'mob') {
+      const m = e.obj as MobEntity;
+      const visSc = getMonsterSpriteScale(m.r);
+      drawDirectionalGroundShadow(
+        ctx,
+        m.x - cx,
+        m.y - cy + 14.5 * visSc,
+        14 * visSc,
+        5.8 * visSc,
+        26 * visSc,
+        quality,
+        sun,
+        atten
+      );
+    } else if (e.kind === 'boss') {
+      const b = e.obj as BossEntity;
+      const sc = clamp(b.r / 22, 1.38, 1.88);
+      drawDirectionalGroundShadow(
+        ctx,
+        b.x - cx,
+        b.y - cy + 18 * sc,
+        19 * sc,
+        7.2 * sc,
+        46 * sc,
+        quality,
+        sun,
+        atten
+      );
+    } else if (e.kind === 'remote') {
+      const rp = e.obj as RemotePlayerEntity;
+      drawDirectionalGroundShadow(
+        ctx,
+        rp.x - cx,
+        rp.y - cy + 11.7,
+        12,
+        5.0,
+        26,
+        quality,
+        sun,
+        atten
+      );
+    } else {
+      const p = e.obj as PlayerEntity;
+      drawDirectionalGroundShadow(
+        ctx,
+        p.x - cx,
+        p.y - cy + p.r * 0.9,
+        p.r * 0.92,
+        p.r * 0.38,
+        26,
+        quality,
+        sun,
+        atten
+      );
+    }
+  }
+}
+
 export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): void {
   const {
     vw,
@@ -664,6 +912,12 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
     dungeonCleared = false,
     forceFullRedraw,
   } = state;
+
+  const quality = state.quality ?? getRenderQualityBudget(DEFAULT_SETTINGS);
+  const sun = state.sun ?? computeSunLightingState(timeOfDay.cycleProgress, world.worldId);
+  const weatherVisuals =
+    state.weatherVisuals ??
+    computeEffectiveWeatherVisuals(createWeatherSystemState(state.weather?.kind ?? 'clear'), sun);
 
   const shakeX = camShake > 0 ? rand(-camShake, camShake) : 0;
   const shakeY = camShake > 0 ? rand(-camShake, camShake) : 0;
@@ -749,7 +1003,7 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
   // 整帧单次无裁切贴图：杜绝非整数 DPR 下脏矩形 clip 边界造成的黑线裂痕与怪物脚下地面抖动偏移
   ctx.drawImage(terrainBuf, 0, 0, ivw, ivh, 0, 0, vw, vh);
 
-  // 水面动态高光（状态提升至循环外，消除每格 fillStyle 重置）
+  // 水面波纹与太阳高光反射
   ctx.fillStyle = world.worldId === 'world2' ? 'rgba(232,121,249,.14)' : 'rgba(160,220,255,.12)';
   const gtWater = gameTime * 2;
   for (let ty = y0; ty <= y1; ty++) {
@@ -760,6 +1014,34 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
       const sx = (tx * TILE - cx) | 0;
       const off = Math.sin(gtWater + tx * 0.7 + ty * 0.4) * 3;
       ctx.fillRect(sx + 4, sy + 10 + off, 20, 2);
+    }
+  }
+
+  if (quality.waterSpecular && sun.directLightStrength > 0.08 && world.worldId !== 'dungeon') {
+    const [sr, sg, sb] = sun.sunColorRgb;
+    const specAlpha = clamp(
+      sun.directLightStrength * weatherVisuals.sunAttenuation * (0.24 + sun.warmth * 0.22),
+      0.06,
+      0.46
+    );
+    ctx.fillStyle =
+      world.worldId === 'world2'
+        ? `rgba(251, 146, 60, ${specAlpha.toFixed(3)})`
+        : `rgba(${sr}, ${sg}, ${sb}, ${specAlpha.toFixed(3)})`;
+    const glintShift = sun.sunDirX * 4;
+    for (let ty = y0; ty <= y1; ty++) {
+      const row = world.tiles[ty];
+      const sy = (ty * TILE - cy) | 0;
+      for (let tx = x0; tx <= x1; tx++) {
+        if (row[tx] !== T_WATER) continue;
+        const hash = ((tx * 73856093) ^ (ty * 19349663)) & 15;
+        if (hash > 7) continue;
+        const pulse = Math.sin(gameTime * 3.1 + tx * 1.1 + ty * 0.8);
+        if (pulse < 0.28) continue;
+        const sx = (tx * TILE - cx) | 0;
+        const w = 6 + Math.round((pulse - 0.28) * 14);
+        ctx.fillRect(sx + 6 + ((hash * 3 + glintShift) % 10), sy + 7 + (hash % 12), w, 2);
+      }
     }
   }
 
@@ -797,6 +1079,9 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
     const isActive = boss?.fixedBossId === arena.id;
     drawBossArenaSigil(ctx, arena, sx, sy, gameTime, cd, isActive);
   }
+
+  // ---- 太阳方位动态地面投影层（在树木、建筑、NPC 与战斗角色之前绘制） ----
+  renderGroundShadowsPass(ctx, state, cx, cy, entCount, quality, sun, weatherVisuals);
 
   // ---- 路牌 ----
   for (let i = 0; i < world.signposts.length; i++) {
@@ -864,7 +1149,7 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
     const d = drops[i];
     const sx = d.x - cx;
     const sy = d.y - cy;
-    if (sx < -50 || sy < -50 || sx > vw + 50 || sy > vh + 50) continue;
+    if (sx < -55 || sy < -95 || sx > vw + 55 || sy > vh + 55) continue;
     drawDrop(ctx, d, sx, sy, gameTime);
   }
 
@@ -1018,6 +1303,8 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
     const rad =
       kind === 'slash'
         ? (pt.r1 ?? pt.r ?? 64) + 18
+        : kind === 'beam' || kind === 'bolt' || kind === 'dome'
+        ? (pt.r1 ?? pt.r ?? 90) + 40
         : isRingLike
         ? (pt.r1 ?? 60) + 14
         : (pt.r ?? 3) + 10;
@@ -1105,6 +1392,62 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
       continue;
     }
 
+    if (kind === 'beam' || kind === 'bolt') {
+      const w = lerp(pt.r0 ?? 18, pt.r1 ?? 42, 1 - a);
+      const h = kind === 'bolt' ? 230 : 210;
+      drawGlow(ctx, sx, sy, w * 2.2, pt.color, a * 0.45);
+      ctx.save();
+      ctx.globalAlpha = a * 0.85;
+      const g = ctx.createLinearGradient(sx, sy - h, sx, sy);
+      g.addColorStop(0, 'rgba(255,255,255,0)');
+      g.addColorStop(0.65, pt.color);
+      g.addColorStop(1, '#fffbeb');
+      ctx.fillStyle = g;
+      if (kind === 'beam') {
+        ctx.fillRect(sx - w * 0.5, sy - h, w, h);
+        ctx.fillStyle = '#fffbeb';
+        ctx.globalAlpha = a * 0.72;
+        ctx.fillRect(sx - w * 0.2, sy - h * 0.92, w * 0.4, h * 0.92);
+      } else {
+        ctx.strokeStyle = pt.color;
+        ctx.lineWidth = Math.max(2, w * 0.28);
+        ctx.beginPath();
+        ctx.moveTo(sx + Math.sin(pt.ang ?? 0) * 18, sy - h);
+        ctx.lineTo(sx - 10, sy - h * 0.66);
+        ctx.lineTo(sx + 12, sy - h * 0.34);
+        ctx.lineTo(sx, sy);
+        ctx.stroke();
+        ctx.strokeStyle = '#fffbeb';
+        ctx.lineWidth = Math.max(1, w * 0.12);
+        ctx.stroke();
+      }
+      ctx.restore();
+      continue;
+    }
+
+    if (kind === 'dome') {
+      const t = 1 - a;
+      const r = lerp(pt.r0 ?? 18, pt.r1 ?? 72, 1 - Math.pow(1 - t, 2));
+      ctx.save();
+      ctx.globalAlpha = a * 0.22;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.arc(sx, sy - r * 0.18, r, 0, TAU);
+      ctx.fill();
+      ctx.globalAlpha = a * 0.85;
+      ctx.strokeStyle = pt.color;
+      ctx.lineWidth = 2.6 * a + 1;
+      ctx.stroke();
+      ctx.globalAlpha = a * 0.55;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(sx, sy - r * 0.18, r * 0.88, Math.PI * 1.12, Math.PI * 1.72);
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
     if (isRingLike) {
       const t = 1 - a;
       const r = lerp(pt.r0 ?? 6, pt.r1 ?? 60, t);
@@ -1118,24 +1461,50 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
     }
 
     if (kind === 'shard') {
-      const sz = (pt.r ?? 3.4) * (0.55 + a * 0.75);
+      const sz = (pt.r ?? 3.4) * (0.55 + a * 0.8);
       const ang = pt.ang ?? Math.atan2(pt.vy ?? 0, pt.vx ?? 1);
+      const variant = (Math.round(pt.width ?? 0) % 4 + 4) % 4;
       ctx.save();
       ctx.translate(sx, sy);
       ctx.rotate(ang);
-      ctx.globalAlpha = a * 0.94;
+      ctx.globalAlpha = a * 0.95;
       ctx.fillStyle = pt.color;
+      ctx.strokeStyle = 'rgba(9, 13, 22, 0.78)';
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(sz * 2.1, 0);
-      ctx.lineTo(0, sz * 0.65);
-      ctx.lineTo(-sz * 1.4, 0);
-      ctx.lineTo(0, -sz * 0.65);
+      if (variant === 0) {
+        // 尖锐晶屑菱形
+        ctx.moveTo(sz * 2.15, 0);
+        ctx.lineTo(0, sz * 0.68);
+        ctx.lineTo(-sz * 1.45, 0);
+        ctx.lineTo(0, -sz * 0.68);
+      } else if (variant === 1) {
+        // 锯齿甲片/石块碎片
+        ctx.moveTo(sz * 1.65, -sz * 0.35);
+        ctx.lineTo(sz * 0.45, sz * 0.85);
+        ctx.lineTo(-sz * 1.35, sz * 0.45);
+        ctx.lineTo(-sz * 0.95, -sz * 0.75);
+      } else if (variant === 2) {
+        // 三角锋芒碎刺
+        ctx.moveTo(sz * 2.2, 0);
+        ctx.lineTo(-sz * 1.2, sz * 0.85);
+        ctx.lineTo(-sz * 0.55, 0);
+        ctx.lineTo(-sz * 1.2, -sz * 0.85);
+      } else {
+        // 不规则折棱晶块
+        ctx.moveTo(sz * 1.8, 0.2 * sz);
+        ctx.lineTo(sz * 0.3, sz * 0.95);
+        ctx.lineTo(-sz * 1.5, 0.1 * sz);
+        ctx.lineTo(-sz * 0.4, -sz * 0.85);
+      }
       ctx.closePath();
       ctx.fill();
-      ctx.globalAlpha = a * 0.75;
+      ctx.stroke();
+
+      ctx.globalAlpha = a * 0.82;
       ctx.fillStyle = '#fffbeb';
       ctx.beginPath();
-      ctx.moveTo(sz * 1.15, 0);
+      ctx.moveTo(sz * 1.25, 0);
       ctx.lineTo(0, sz * 0.28);
       ctx.lineTo(-sz * 0.65, 0);
       ctx.lineTo(0, -sz * 0.28);
@@ -1157,13 +1526,14 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
   }
   ctx.globalAlpha = 1;
 
-  // ---- 动态昼夜光照系统 ----
-  renderDayNightLighting(ctx, state, cx, cy);
+  // ---- 环境飘浮微粒（花瓣落英 / 阳光尘埃 / 灰烬光尘） ----
+  renderAmbientAtmosphereParticles(ctx, state, cx, cy, sun, weatherVisuals, quality);
 
-  // ---- 全局天气覆盖层与雨/雪/大雾粒子 ----
-  if (state.weather && state.weather.kind !== 'clear') {
-    renderWeatherOverlayAndParticles(ctx, state, cx, cy);
-  }
+  // ---- 动态昼夜光照系统 ----
+  renderDayNightLighting(ctx, state, cx, cy, sun, weatherVisuals, quality);
+
+  // ---- 全局天气覆盖层与平顺混合粒子 ----
+  renderWeatherOverlayAndParticles(ctx, state, cx, cy, weatherVisuals, quality);
 
   // ---- 飘字（在光照之上，始终清晰可读） ----
   ctx.textAlign = 'center';
@@ -1222,21 +1592,138 @@ export function renderWorld(ctx: CanvasRenderingContext2D, state: RenderState): 
   ctx.imageSmoothingEnabled = prevSmoothVig;
 }
 
+function renderAmbientAtmosphereParticles(
+  ctx: CanvasRenderingContext2D,
+  state: RenderState,
+  cx: number,
+  cy: number,
+  sun: SunLightingState,
+  weatherVisuals: EffectiveWeatherVisuals,
+  quality: RenderQualityBudget
+): void {
+  const cap = quality.ambientParticleCap;
+  if (cap <= 0) return;
+
+  const { vw, vh, gameTime, world } = state;
+  const isW2 = world.worldId === 'world2';
+  const isDungeon = world.worldId === 'dungeon';
+  const breezeW = weatherVisuals.weights.breeze;
+  const clearW = weatherVisuals.weights.clear;
+  const stormDamp = clamp(1 - weatherVisuals.weights.thunderstorm * 0.85, 0.15, 1);
+
+  const windX = weatherVisuals.windX;
+  const windY = Math.max(8, Math.abs(weatherVisuals.windY) * 0.24);
+
+  // 1. Wind-drifting petals / embers (stronger in breeze, subtle in clear daylight)
+  const petalIntensity = isDungeon ? 0.25 : clamp(breezeW * 1.0 + clearW * 0.32, 0.12, 1) * stormDamp;
+  const petalCount = Math.round(cap * 0.56 * petalIntensity);
+  if (petalCount > 0) {
+    ctx.save();
+    for (let i = 0; i < petalCount; i++) {
+      const sA = (i * 1597 + 19) % 997;
+      const sB = (i * 2903 + 71) % 991;
+      const depth = 0.72 + (i % 4) * 0.16;
+      const flutter = Math.sin(gameTime * (1.8 + (i % 3) * 0.5) + i * 1.7) * 18;
+      const xRaw = sA * 2.4 + gameTime * (windX * 0.72 * depth) + flutter - cx * (0.28 * depth);
+      const yRaw = sB * 2.1 + gameTime * (windY * 0.85 * depth) - cy * (0.28 * depth);
+      const sx = ((xRaw % (vw + 60)) + (vw + 60)) % (vw + 60) - 30;
+      const sy = ((yRaw % (vh + 60)) + (vh + 60)) % (vh + 60) - 30;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(gameTime * (1.2 + (i % 5) * 0.35) + i);
+      ctx.globalAlpha = clamp(0.45 + breezeW * 0.38, 0.28, 0.82) * depth * 0.85;
+      if (isW2) {
+        ctx.fillStyle = i % 2 === 0 ? '#fb923c' : '#fde047';
+        ctx.fillRect(-1.8, -1.2, 3.6, 2.4);
+      } else if (isDungeon) {
+        ctx.fillStyle = i % 2 === 0 ? '#c084fc' : '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(0, 0, 1.8, 0, TAU);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = i % 5 === 0 ? '#bbf7d0' : i % 2 === 0 ? '#fbcfe8' : '#fef08a';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 3.4 * depth, 1.7 * depth, 0, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // 2. Warm sunlit floating motes / golden dust in sunbeams
+  const moteBoost = isDungeon ? 0.35 : clamp(sun.directLightStrength * weatherVisuals.sunAttenuation * 0.95 + 0.15, 0.12, 1);
+  const moteCount = Math.round(cap * 0.44 * moteBoost);
+  if (moteCount > 0) {
+    const moteColor = isDungeon ? '#818cf8' : sun.warmth > 0.35 ? '#fde68a' : '#fef9c3';
+    const moteGlow = getGlowSprite(moteColor);
+    ctx.save();
+    for (let i = 0; i < moteCount; i++) {
+      const sA = (i * 1949 + 37) % 997;
+      const sB = (i * 3187 + 53) % 991;
+      const xRaw = sA * 2.5 + gameTime * (windX * 0.25) + Math.sin(gameTime * 0.9 + i) * 14 - cx * 0.22;
+      const yRaw = sB * 2.3 + Math.cos(gameTime * 0.75 + i * 1.4) * 16 - cy * 0.22;
+      const sx = ((xRaw % (vw + 40)) + (vw + 40)) % (vw + 40) - 20;
+      const sy = ((yRaw % (vh + 40)) + (vh + 40)) % (vh + 40) - 20;
+      const pulse = 0.45 + 0.55 * Math.sin(gameTime * 2.4 + i * 2.1);
+      const r = 2.6 + (i % 3) * 1.2;
+      ctx.globalAlpha = clamp(0.16 + sun.warmth * 0.22, 0.12, 0.38) * pulse;
+      ctx.drawImage(moteGlow, sx - r * 2, sy - r * 2, r * 4, r * 4);
+    }
+    ctx.restore();
+  }
+}
+
 function renderDayNightLighting(
   ctx: CanvasRenderingContext2D,
   state: RenderState,
   cx: number,
-  cy: number
+  cy: number,
+  sun: SunLightingState,
+  weatherVisuals: EffectiveWeatherVisuals,
+  quality: RenderQualityBudget
 ): void {
   const { vw, vh, timeOfDay, player, world, projectiles, boss, gameTime } = state;
 
-  // 黄昏暖色滤镜（即便黑暗度较低也能体现日落氛围）
-  if (timeOfDay.phase === '黄昏' && timeOfDay.tintColor !== 'rgba(0, 0, 0, 0)') {
+  // Warm dawn/dusk horizon radiance on 2D canvas (supplements WebGL2 grading and supports basic/Canvas fallback)
+  if (quality.lightingQuality !== 'off' && sun.warmth > 0.06 && sun.directLightStrength > 0.04) {
+    const warmStrength =
+      sun.warmth *
+      weatherVisuals.sunAttenuation *
+      (quality.lightingQuality === 'basic' ? 0.1 : 0.15);
+    if (warmStrength > 0.01) {
+      const sunPxX = sun.sunScreenX * vw;
+      const sunPxY = sun.sunScreenY * vh;
+      const rad = Math.max(vw, vh) * 0.78;
+      const sunGlow = getGlowSprite(sun.warmth > 0.5 ? '#fb923c' : '#fde047');
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      ctx.globalAlpha = clamp(warmStrength, 0.02, 0.22);
+      ctx.drawImage(sunGlow, sunPxX - rad, sunPxY - rad, rad * 2, rad * 2);
+      ctx.restore();
+    }
+  }
+
+  // Fallback subtle dusk tint on basic/off lighting tiers
+  if (
+    (quality.lightingQuality === 'off' || quality.lightingQuality === 'basic') &&
+    timeOfDay.phase === '黄昏' &&
+    timeOfDay.tintColor !== 'rgba(0, 0, 0, 0)'
+  ) {
     ctx.fillStyle = timeOfDay.tintColor;
     ctx.fillRect(0, 0, vw, vh);
   }
 
   if (timeOfDay.darkness <= 0.02) return;
+
+  // On 'off' preset, apply a gentler night tint that keeps world completely readable without heavy cutout pass
+  if (quality.lightingQuality === 'off') {
+    const safeDark = clamp(timeOfDay.darkness * 0.52, 0, 0.38);
+    ctx.fillStyle = `rgba(10, 18, 38, ${safeDark.toFixed(3)})`;
+    ctx.fillRect(0, 0, vw, vh);
+    return;
+  }
 
   const light = ensureLightCanvas(vw, vh);
   if (!light || !lightCanvas) return;
@@ -1349,10 +1836,6 @@ function drawTorch(
 ): void {
   ctx.save();
   ctx.translate(sx, sy);
-  ctx.fillStyle = 'rgba(0,0,0,.38)';
-  ctx.beginPath();
-  ctx.ellipse(0, 10, 9, 4, 0, 0, TAU);
-  ctx.fill();
 
   // 木桩火盆
   ctx.fillStyle = '#4a3219';
@@ -1389,10 +1872,6 @@ function drawChest(
 ): void {
   ctx.save();
   ctx.translate(sx, sy);
-  ctx.fillStyle = 'rgba(0,0,0,.4)';
-  ctx.beginPath();
-  ctx.ellipse(0, 11, 16, 6, 0, 0, TAU);
-  ctx.fill();
   if (!c.opened) {
     const bob = Math.sin(gameTime * 2.4 + c.ph) * 2;
     ctx.translate(0, bob - 4);
@@ -1482,7 +1961,7 @@ function drawBossArenaSigil(
   ctx.restore();
 }
 
-function drawCompactGateBadge(
+export function drawCompactGateBadge(
   ctx: CanvasRenderingContext2D,
   text: string,
   y: number,
@@ -1652,11 +2131,6 @@ function drawSocialBoard(
   ctx.save();
   ctx.translate(sx, sy);
 
-  ctx.fillStyle = 'rgba(0,0,0,0.4)';
-  ctx.beginPath();
-  ctx.ellipse(0, 11, 14, 4.5, 0, 0, TAU);
-  ctx.fill();
-
   ctx.fillStyle = '#78350f';
   ctx.strokeStyle = '#0f172a';
   ctx.lineWidth = 1.3;
@@ -1778,14 +2252,25 @@ function drawLongBackHair(ctx: CanvasRenderingContext2D, hairColor: string): voi
   ctx.fill();
   ctx.stroke();
 
-  // Subtle curved strand shadow lines for lush volume
-  ctx.strokeStyle = 'rgba(15,23,42,0.18)';
+  // Soft layered strand shadows & sunlit edge gloss
+  ctx.strokeStyle = 'rgba(15,23,42,0.22)';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.moveTo(-6.4, -5.0);
+  ctx.quadraticCurveTo(-7.4, -0.4, -6.1, 3.3);
+  ctx.moveTo(6.4, -5.0);
+  ctx.quadraticCurveTo(7.4, -0.4, 6.1, 3.3);
+  ctx.moveTo(-2.5, -2.0);
+  ctx.quadraticCurveTo(-2.8, 1.5, -2.2, 3.8);
+  ctx.moveTo(2.5, -2.0);
+  ctx.quadraticCurveTo(2.8, 1.5, 2.2, 3.8);
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
   ctx.lineWidth = 0.9;
   ctx.beginPath();
-  ctx.moveTo(-6.2, -5.0);
-  ctx.quadraticCurveTo(-7.2, -0.5, -6.0, 3.2);
-  ctx.moveTo(6.2, -5.0);
-  ctx.quadraticCurveTo(7.2, -0.5, 6.0, 3.2);
+  ctx.moveTo(-8.8, -6.5);
+  ctx.quadraticCurveTo(-10.0, -1.5, -8.3, 2.2);
   ctx.stroke();
 }
 
@@ -1807,18 +2292,18 @@ function drawChibiHeadWithHair(
   const skinL = opts.skinLight ?? '#ffebd6';
   const skinD = opts.skinDark ?? '#f1b98c';
 
-  // Cute Chibi Ears
+  // Cute Chibi Ears with inner shell tint
   for (const s of [-1, 1]) {
     ctx.fillStyle = skinD;
     ctx.strokeStyle = ink;
     ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.ellipse(s * 8.4, -10.8, 1.8, 2.3, 0, 0, TAU);
+    ctx.ellipse(s * 8.4, -10.8, 1.85, 2.35, 0, 0, TAU);
     ctx.fill();
     ctx.stroke();
   }
 
-  // Sculpted Chibi Head (cel-shaded oval without per-frame gradient alloc)
+  // Sculpted Chibi Head + lower jaw cel-shadow crescent
   ctx.fillStyle = skinL;
   ctx.strokeStyle = ink;
   ctx.lineWidth = 1.45;
@@ -1829,19 +2314,38 @@ function drawChibiHeadWithHair(
   ctx.bezierCurveTo(-4.4, -4.0, -8.3, -6.2, -8.4, -13.2);
   ctx.closePath();
   ctx.fill();
+
+  // Warm chin/jawline cel shadow + under-bang soft shadow
+  ctx.fillStyle = skinD;
+  ctx.beginPath();
+  ctx.moveTo(-7.2, -7.2);
+  ctx.quadraticCurveTo(0, -4.8, 7.2, -7.2);
+  ctx.bezierCurveTo(5.6, -4.5, 2.6, -4.2, 0, -4.2);
+  ctx.bezierCurveTo(-2.6, -4.2, -5.6, -4.5, -7.2, -7.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.moveTo(-8.4, -13.2);
+  ctx.bezierCurveTo(-8.6, -19.8, 8.6, -19.8, 8.4, -13.2);
+  ctx.bezierCurveTo(8.3, -6.2, 4.4, -4.0, 0, -4.0);
+  ctx.bezierCurveTo(-4.4, -4.0, -8.3, -6.2, -8.4, -13.2);
+  ctx.closePath();
   ctx.stroke();
 
-  // Soft Warm Cheek Blush
-  ctx.fillStyle = 'rgba(244,114,182,0.18)';
+  // Soft Warm Cheek Blush & subtle nose gleam
+  ctx.fillStyle = 'rgba(244,114,182,0.22)';
   ctx.beginPath();
-  ctx.ellipse(-4.8, -9.1, 1.4, 0.72, 0, 0, TAU);
-  ctx.ellipse(4.8, -9.1, 1.4, 0.72, 0, 0, TAU);
+  ctx.ellipse(-4.8, -8.9, 1.5, 0.78, 0, 0, TAU);
+  ctx.ellipse(4.8, -8.9, 1.5, 0.78, 0, 0, TAU);
   ctx.fill();
 
   // Hair Crown Back Volume
   ctx.fillStyle = opts.hairColor;
   ctx.beginPath();
-  ctx.arc(0, -13.6, 8.75, Math.PI * 0.92, Math.PI * 2.08);
+  ctx.arc(0, -13.6, 8.8, Math.PI * 0.92, Math.PI * 2.08);
   ctx.fill();
 
   // Expressive Eyes
@@ -1849,15 +2353,21 @@ function drawChibiHeadWithHair(
 
   // Delicate Chibi Smile
   if (!opts.skipMouth) {
-    ctx.strokeStyle = '#b45309';
-    ctx.lineWidth = 0.95;
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 1.0;
     ctx.beginPath();
-    ctx.arc(opts.ex * 0.65, opts.ey + 3.2, 0.95, 0.25, Math.PI - 0.25);
+    ctx.arc(opts.ex * 0.65, opts.ey + 3.15, 0.98, 0.25, Math.PI - 0.25);
     ctx.stroke();
   }
 
   // Framing Side-locks & Layered Bangs
   if (!opts.skipBangs) {
+    // Under-bang cast shadow on forehead
+    ctx.fillStyle = 'rgba(180, 110, 75, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, -13.3, 6.8, 1.8, 0, 0, TAU);
+    ctx.fill();
+
     ctx.fillStyle = opts.hairColor;
     ctx.strokeStyle = ink;
     ctx.lineWidth = 1.15;
@@ -1877,12 +2387,17 @@ function drawChibiHeadWithHair(
     ctx.fill();
     ctx.stroke();
 
-    // Subtle Hair Highlight Gloss
-    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-    ctx.lineWidth = 1.25;
+    // Anime Hair Angel-Halo Highlight
+    ctx.strokeStyle = 'rgba(255,255,255,0.36)';
+    ctx.lineWidth = 1.35;
     ctx.beginPath();
-    ctx.arc(0, -14.2, 5.2, Math.PI * 1.18, Math.PI * 1.82);
+    ctx.arc(0, -14.1, 5.3, Math.PI * 1.15, Math.PI * 1.85);
     ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.42)';
+    ctx.beginPath();
+    ctx.ellipse(-2.3, -15.6, 1.4, 0.55, -0.3, 0, TAU);
+    ctx.ellipse(2.6, -15.5, 1.1, 0.5, 0.3, 0, TAU);
+    ctx.fill();
   }
 }
 
@@ -1892,17 +2407,32 @@ function drawChibiNpcBase(ctx: CanvasRenderingContext2D, opts: ChibiNpcVisualOpt
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // 1. Sleek Back Cape
+  // 1. Sleek Shaded Back Cape
   ctx.fillStyle = opts.cloakColor;
   ctx.strokeStyle = ink;
   ctx.lineWidth = 1.35;
   ctx.beginPath();
   ctx.moveTo(-7.2, -4.5);
-  ctx.quadraticCurveTo(-11.2, 5.5, -7.8, 12.0);
-  ctx.lineTo(7.8, 12.0);
-  ctx.quadraticCurveTo(11.2, 5.5, 7.2, -4.5);
+  ctx.quadraticCurveTo(-11.4, 5.5, -8.0, 12.2);
+  ctx.lineTo(8.0, 12.2);
+  ctx.quadraticCurveTo(11.4, 5.5, 7.2, -4.5);
   ctx.closePath();
   ctx.fill();
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.24)';
+  ctx.beginPath();
+  ctx.moveTo(-8.4, 7.2);
+  ctx.lineTo(8.4, 7.2);
+  ctx.lineTo(8.0, 12.0);
+  ctx.lineTo(-8.0, 12.0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = ink;
+  ctx.beginPath();
+  ctx.moveTo(-7.2, -4.5);
+  ctx.quadraticCurveTo(-11.4, 5.5, -8.0, 12.2);
+  ctx.lineTo(8.0, 12.2);
+  ctx.quadraticCurveTo(11.4, 5.5, 7.2, -4.5);
+  ctx.closePath();
   ctx.stroke();
 
   // 1.5 Long Back Hair Behind Shoulders & Torso
@@ -1910,7 +2440,7 @@ function drawChibiNpcBase(ctx: CanvasRenderingContext2D, opts: ChibiNpcVisualOpt
     drawLongBackHair(ctx, opts.hairColor);
   }
 
-  // 2. Compact Cuffed Boots
+  // 2. Compact Cuffed Boots with highlight
   for (const bx of [-3.6, 3.6]) {
     ctx.fillStyle = '#334155';
     ctx.strokeStyle = ink;
@@ -1918,12 +2448,14 @@ function drawChibiNpcBase(ctx: CanvasRenderingContext2D, opts: ChibiNpcVisualOpt
     ctx.beginPath();
     ctx.roundRect(bx - 2.3, 8.0, 4.6, 5.2, 2.0);
     ctx.fill();
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(bx - 2.0, 11.4, 4.0, 1.6);
     ctx.stroke();
     ctx.fillStyle = opts.trimColor;
-    ctx.fillRect(bx - 1.6, 8.4, 3.2, 1.3);
+    ctx.fillRect(bx - 1.7, 8.3, 3.4, 1.35);
   }
 
-  // 3. Tapered Heroic-Chibi Torso / Coat / Robe
+  // 3. Cel-Shaded Tapered Heroic-Chibi Torso / Coat / Robe
   ctx.fillStyle = opts.robeLight;
   ctx.strokeStyle = ink;
   ctx.lineWidth = 1.4;
@@ -1937,6 +2469,37 @@ function drawChibiNpcBase(ctx: CanvasRenderingContext2D, opts: ChibiNpcVisualOpt
   ctx.quadraticCurveTo(-7.0, 0.5, -6.8, -5.0);
   ctx.closePath();
   ctx.fill();
+
+  // Cel skirt lower tone & shoulder top highlight
+  ctx.fillStyle = opts.robeDark;
+  ctx.beginPath();
+  ctx.moveTo(-6.2, 3.2);
+  ctx.lineTo(6.2, 3.2);
+  ctx.lineTo(8.6, 9.1);
+  ctx.quadraticCurveTo(0, 11.2, -8.6, 9.1);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(255,255,255,0.22)';
+  ctx.beginPath();
+  ctx.moveTo(-5.8, -4.6);
+  ctx.lineTo(5.8, -4.6);
+  ctx.lineTo(4.2, -1.2);
+  ctx.lineTo(-4.2, -1.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(-6.8, -5.0);
+  ctx.lineTo(6.8, -5.0);
+  ctx.quadraticCurveTo(7.0, 0.5, 6.0, 2.5);
+  ctx.lineTo(8.8, 9.2);
+  ctx.quadraticCurveTo(0, 11.4, -8.8, 9.2);
+  ctx.lineTo(-6.0, 2.5);
+  ctx.quadraticCurveTo(-7.0, 0.5, -6.8, -5.0);
+  ctx.closePath();
   ctx.stroke();
 
   // Front Tabard / Stole / Apron
@@ -1962,6 +2525,9 @@ function drawChibiNpcBase(ctx: CanvasRenderingContext2D, opts: ChibiNpcVisualOpt
   ctx.lineTo(4.8, -5.0);
   ctx.closePath();
   ctx.fill();
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 0.85;
+  ctx.stroke();
 
   ctx.fillStyle = '#1e293b';
   ctx.fillRect(-6.2, 2.0, 12.4, 2.2);
@@ -1969,6 +2535,7 @@ function drawChibiNpcBase(ctx: CanvasRenderingContext2D, opts: ChibiNpcVisualOpt
   ctx.beginPath();
   ctx.roundRect(-2.0, 1.5, 4.0, 3.2, 0.9);
   ctx.fill();
+  ctx.stroke();
 
   // Articulated Sleeves & Hands
   for (const s of [-1, 1]) {
@@ -1979,6 +2546,8 @@ function drawChibiNpcBase(ctx: CanvasRenderingContext2D, opts: ChibiNpcVisualOpt
     ctx.ellipse(s * 7.6, -1.2, 2.6, 3.6, s * 0.35, 0, TAU);
     ctx.fill();
     ctx.stroke();
+    ctx.fillStyle = opts.trimColor;
+    ctx.fillRect(s * 7.5 - 1.3, 0.6, 2.6, 1.1);
     ctx.fillStyle = opts.skinLight ?? '#ffebd6';
     ctx.beginPath();
     ctx.arc(s * 8.4, 2.0, 1.85, 0, TAU);
@@ -2152,10 +2721,6 @@ function drawMerchant(
   ctx.save();
   ctx.translate(sx, sy);
   const bob = Math.sin(gameTime * 1.8) * 1.4;
-  ctx.fillStyle = 'rgba(0,0,0,.42)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12.5, 13.5, 5.0, 0, 0, TAU);
-  ctx.fill();
 
   drawGlow(ctx, 0, 0, 28, '#fbbf24', 0.25);
 
@@ -2224,10 +2789,6 @@ function drawElder(
   ctx.save();
   ctx.translate(sx, sy);
   const bob = Math.sin(gameTime * 1.6 + elder.ph) * 1.3;
-  ctx.fillStyle = 'rgba(0,0,0,.42)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12.5, 13.5, 5.0, 0, 0, TAU);
-  ctx.fill();
 
   drawGlow(ctx, 0, 0, 28, atLevelCap ? '#fbbf24' : '#38bdf8', atLevelCap ? 0.32 : 0.24);
 
@@ -2290,62 +2851,120 @@ function drawElder(
   ctx.restore();
 }
 
-function drawDrop(
+export function drawDropCutout(
   ctx: CanvasRenderingContext2D,
   d: DropEntity,
-  sx: number,
-  sy: number,
-  gameTime: number
+  gameTime: number,
+  options?: { includeGlow?: boolean }
 ): void {
-  const bob = Math.sin(gameTime * 4 + d.bob) * 3;
-  const alpha = d.life < 4 ? Math.sin(d.life * 12) * 0.5 + 0.5 : 1;
-  ctx.globalAlpha = alpha;
+  const rarity =
+    d.gearItem?.rarity ??
+    d.skillBook?.rarity ??
+    (d.materialId ? MATERIAL_MAP[d.materialId]?.rarity : undefined);
+  const prof = getDropVisualProfile(d.kind, rarity);
+  const pulse = 0.5 + 0.5 * Math.sin(gameTime * 5 + d.bob);
+  const includeGlow = options?.includeGlow ?? false;
+
   ctx.save();
-  ctx.translate(sx, sy + bob);
+  const landPulse = d.landPulse ?? 0;
+  let scaleX = 1;
+  let scaleY = 1;
+  if ((d.vz ?? 0) > 70) {
+    scaleX = 0.88;
+    scaleY = 1.14;
+  } else if (landPulse > 0.02) {
+    scaleX = 1 + landPulse * 0.26;
+    scaleY = 1 - landPulse * 0.22;
+  }
+  ctx.scale(scaleX, scaleY);
+
   if (d.kind === 'gold') {
-    drawGlow(ctx, 0, 0, 13, '#fbbf24', 0.45);
+    const spinW = 0.62 + Math.abs(Math.cos(gameTime * 3.6 + d.bob)) * 0.38;
+    if (includeGlow) drawGlow(ctx, 0, 0, 14, '#fbbf24', 0.48);
+    ctx.save();
+    ctx.scale(spinW, 1);
+    ctx.fillStyle = '#d97706';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(0, 0, 6.4, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
     ctx.fillStyle = '#fbbf24';
     ctx.beginPath();
-    ctx.arc(0, 0, 6, 0, TAU);
+    ctx.arc(-0.3, -0.3, 5.1, 0, TAU);
     ctx.fill();
-    ctx.fillStyle = '#fde68a';
+    ctx.fillStyle = '#fef3c7';
     ctx.beginPath();
-    ctx.arc(-1.5, -1.5, 2.6, 0, TAU);
+    ctx.arc(-1.8, -1.8, 2.1, 0, TAU);
     ctx.fill();
+    ctx.restore();
   } else if (d.kind === 'potion') {
-    drawGlow(ctx, 0, 0, 14, '#22c55e', 0.42);
-    ctx.fillStyle = '#22c55e';
-    ctx.fillRect(-4, -4, 8, 10);
-    ctx.fillStyle = '#86efac';
-    ctx.fillRect(-2, -9, 4, 6);
-  } else if (d.kind === 'soulstone') {
-    drawGlow(ctx, 0, 0, 18, '#38bdf8', 0.5);
-    ctx.fillStyle = '#818cf8';
+    if (includeGlow) drawGlow(ctx, 0, 0, 14, '#22c55e', 0.44);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.fillStyle = '#16a34a';
     ctx.beginPath();
-    ctx.moveTo(0, -11);
-    ctx.lineTo(8, -2);
-    ctx.lineTo(5, 9);
-    ctx.lineTo(-5, 9);
-    ctx.lineTo(-8, -2);
+    ctx.roundRect(-4.6, -4, 9.2, 10, 2.6);
+    ctx.fill();
+    ctx.fillStyle = '#4ade80';
+    ctx.beginPath();
+    ctx.roundRect(-3.6, -2.5, 4.2, 6.4, 1.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#86efac';
+    ctx.fillRect(-2.2, -9, 4.4, 5.5);
+    ctx.strokeRect(-2.2, -9, 4.4, 5.5);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(-2.6, -11, 5.2, 2.4);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-2.1, -1.2, 1.1, 0, TAU);
+    ctx.fill();
+  } else if (d.kind === 'soulstone') {
+    if (includeGlow) drawGlow(ctx, 0, 0, 20, '#38bdf8', 0.56);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
+    ctx.fillStyle = '#4f46e5';
+    ctx.beginPath();
+    ctx.moveTo(0, -11.5);
+    ctx.lineTo(8.5, -2);
+    ctx.lineTo(5.2, 9.5);
+    ctx.lineTo(-5.2, 9.5);
+    ctx.lineTo(-8.5, -2);
     ctx.closePath();
     ctx.fill();
+    ctx.fillStyle = '#818cf8';
+    ctx.beginPath();
+    ctx.moveTo(0, -11.5);
+    ctx.lineTo(-8.5, -2);
+    ctx.lineTo(-5.2, 9.5);
+    ctx.lineTo(0, 9.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
     ctx.fillStyle = '#bae6fd';
     ctx.beginPath();
     ctx.moveTo(0, -7);
-    ctx.lineTo(4, -1);
-    ctx.lineTo(0, 5);
-    ctx.lineTo(-4, -1);
+    ctx.lineTo(4.2, -1);
+    ctx.lineTo(0, 5.5);
+    ctx.lineTo(-4.2, -1);
     ctx.closePath();
     ctx.fill();
-  } else if (d.kind === 'material') {
-    const matDef = d.materialId ? MATERIAL_MAP[d.materialId] : undefined;
-    const matColor = matDef ? RARITY_META[matDef.rarity].color : '#38bdf8';
-    drawGlow(ctx, 0, 0, 14, matColor, 0.44);
-    ctx.fillStyle = '#334155';
+    ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(0, 1, 7.5, 0, TAU);
+    ctx.arc(-1.4, -3.2, 1.2, 0, TAU);
     ctx.fill();
-    ctx.fillStyle = matColor;
+  } else if (d.kind === 'material') {
+    if (includeGlow) drawGlow(ctx, 0, 0, 15, prof.color, 0.48);
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(0, 1, 7.6, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = prof.color;
     ctx.beginPath();
     ctx.moveTo(0, -8);
     ctx.lineTo(6, -1);
@@ -2354,42 +2973,165 @@ function drawDrop(
     ctx.lineTo(-6, -1);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.82)';
     ctx.beginPath();
     ctx.arc(-1.5, -2, 2, 0, TAU);
     ctx.fill();
   } else if (d.kind === 'skillbook') {
-    const bookCol = d.skillBook ? RARITY_META[d.skillBook.rarity].color : '#38bdf8';
-    drawGlow(ctx, 0, 0, 16, bookCol, 0.48);
+    if (includeGlow) drawGlow(ctx, 0, 0, 18, prof.color, 0.54);
     ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
     ctx.fillRect(-8, -9, 16, 18);
-    ctx.fillStyle = bookCol;
+    ctx.strokeRect(-8, -9, 16, 18);
+    ctx.fillStyle = prof.color;
     ctx.fillRect(-6, -7, 12, 14);
     ctx.fillStyle = '#fef08a';
+    ctx.fillRect(-8, -9, 3, 18);
     ctx.fillRect(-4, -3, 8, 2);
     ctx.fillRect(-1, -6, 2, 8);
   } else {
-    const rarityColor = d.gearItem ? RARITY_META[d.gearItem.rarity].color : '#c084fc';
-    drawGlow(ctx, 0, 0, 16, rarityColor, 0.48);
-    ctx.fillStyle = rarityColor;
+    if (includeGlow) drawGlow(ctx, 0, 0, 18, prof.color, 0.56);
+    ctx.fillStyle = prof.color;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
-    ctx.moveTo(0, -10);
-    ctx.lineTo(9, 0);
-    ctx.lineTo(0, 10);
-    ctx.lineTo(-9, 0);
+    ctx.moveTo(0, -10.5);
+    ctx.lineTo(9.5, 0);
+    ctx.lineTo(0, 10.5);
+    ctx.lineTo(-9.5, 0);
     ctx.closePath();
     ctx.fill();
+    ctx.fillStyle = 'rgba(15,23,42,0.22)';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(9.5, 0);
+    ctx.lineTo(0, 10.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
     ctx.moveTo(0, -5);
-    ctx.lineTo(4, 0);
+    ctx.lineTo(4.2, 0);
     ctx.lineTo(0, 5);
-    ctx.lineTo(-4, 0);
+    ctx.lineTo(-4.2, 0);
     ctx.closePath();
     ctx.fill();
+    if (prof.hasOrbitSparkles) {
+      const arm = 2.8 + pulse * 2.1;
+      const w = 1.05;
+      const gx = 5.5;
+      const gy = -6.5;
+      ctx.fillStyle = '#fffbeb';
+      ctx.beginPath();
+      ctx.moveTo(gx, gy - arm);
+      ctx.lineTo(gx + w, gy - w);
+      ctx.lineTo(gx + arm, gy);
+      ctx.lineTo(gx + w, gy + w);
+      ctx.lineTo(gx, gy + arm);
+      ctx.lineTo(gx - w, gy + w);
+      ctx.lineTo(gx - arm, gy);
+      ctx.lineTo(gx - w, gy - w);
+      ctx.closePath();
+      ctx.fill();
+    }
   }
   ctx.restore();
-  ctx.globalAlpha = 1;
+}
+
+function drawDrop(
+  ctx: CanvasRenderingContext2D,
+  d: DropEntity,
+  sx: number,
+  sy: number,
+  gameTime: number
+): void {
+  const rarity =
+    d.gearItem?.rarity ??
+    d.skillBook?.rarity ??
+    (d.materialId ? MATERIAL_MAP[d.materialId]?.rarity : undefined);
+  const prof = getDropVisualProfile(d.kind, rarity);
+
+  const z = Math.max(0, d.z ?? 0);
+  const settled = d.settled !== false;
+  const bob = settled ? Math.sin(gameTime * 4 + d.bob) * 3 : 0;
+  const spawnAge = d.spawnAge ?? 1;
+  const alpha = d.life < 4 ? Math.sin(d.life * 12) * 0.5 + 0.5 : 1;
+  const pulse = 0.5 + 0.5 * Math.sin(gameTime * 5 + d.bob);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // 1. 地面投影（随弹跳高度 z 缩放）
+  const shadowScale = clamp(1 - z * 0.014, 0.42, 1);
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.46)';
+  ctx.beginPath();
+  ctx.ellipse(sx, sy + 7, 7.6 * shadowScale, 3.2 * shadowScale, 0, 0, TAU);
+  ctx.fill();
+
+  // 2. 掉落光环与稀有度冲天光柱（装备 / 技能书 / 灵魂石 / 高阶材料）
+  if (prof.hasLightBeam) {
+    const riseProgress = clamp(spawnAge / 0.28, 0.25, 1);
+    const beamH = prof.beamHeight * riseProgress * (0.92 + pulse * 0.14);
+    const beamW = prof.beamWidth;
+
+    ctx.save();
+    ctx.strokeStyle = prof.color;
+    ctx.globalAlpha = alpha * (0.42 + pulse * 0.25);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 6, 10 + pulse * 2.5, 4.2 + pulse * 1, 0, 0, TAU);
+    ctx.stroke();
+
+    ctx.globalAlpha = alpha * (0.2 + pulse * 0.1);
+    ctx.fillStyle = prof.color;
+    ctx.beginPath();
+    ctx.moveTo(sx - beamW * 0.65, sy + 6);
+    ctx.lineTo(sx - beamW * 0.16, sy + 6 - beamH);
+    ctx.lineTo(sx + beamW * 0.16, sy + 6 - beamH);
+    ctx.lineTo(sx + beamW * 0.65, sy + 6);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.globalAlpha = alpha * (0.38 + pulse * 0.16);
+    ctx.fillStyle = prof.coreColor;
+    ctx.beginPath();
+    ctx.moveTo(sx - beamW * 0.22, sy + 5);
+    ctx.lineTo(sx, sy + 6 - beamH * 0.92);
+    ctx.lineTo(sx + beamW * 0.22, sy + 5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (prof.hasOrbitSparkles) {
+      for (let k = 0; k < 2; k++) {
+        const prog = (gameTime * 0.85 + d.bob * 0.2 + k * 0.5) % 1;
+        const spX = sx + Math.sin(gameTime * 4 + k * Math.PI + d.bob) * (beamW * 0.45);
+        const spY = sy + 4 - prog * beamH * 0.82;
+        ctx.globalAlpha = alpha * (1 - prog) * 0.9;
+        ctx.fillStyle = prof.coreColor;
+        ctx.beginPath();
+        ctx.arc(spX, spY, 1.8, 0, TAU);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  } else if (spawnAge < 0.48) {
+    const flashAlpha = (1 - spawnAge / 0.48) * 0.55;
+    ctx.save();
+    ctx.globalAlpha = alpha * flashAlpha;
+    ctx.strokeStyle = prof.color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 6, 8 + spawnAge * 24, 3.6 + spawnAge * 10, 0, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.translate(sx, sy - z + bob);
+  drawDropCutout(ctx, d, gameTime, { includeGlow: true });
+  ctx.restore();
 }
 
 function drawSignpost(
@@ -2400,10 +3142,6 @@ function drawSignpost(
 ): void {
   ctx.save();
   ctx.translate(sx, sy);
-  ctx.fillStyle = 'rgba(0,0,0,0.38)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12, 10, 4, 0, 0, TAU);
-  ctx.fill();
 
   // 木柱
   ctx.fillStyle = '#5c3a21';
@@ -2451,10 +3189,6 @@ function drawAwakeningNpc(
   ctx.save();
   ctx.translate(sx, sy);
   const bob = Math.sin(gameTime * 2.2 + npc.ph) * 1.4;
-  ctx.fillStyle = 'rgba(0,0,0,.44)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12.5, 13.5, 5.0, 0, 0, TAU);
-  ctx.fill();
 
   drawGlow(ctx, 0, 0, highlight ? 36 : 28, highlight ? '#facc15' : '#38bdf8', highlight ? 0.34 : 0.24);
 
@@ -2518,10 +3252,6 @@ function drawBlacksmith(
   ctx.save();
   ctx.translate(sx, sy);
   const bob = Math.sin(gameTime * 2.0 + npc.ph) * 1.3;
-  ctx.fillStyle = 'rgba(0,0,0,.44)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12.5, 13.5, 5.0, 0, 0, TAU);
-  ctx.fill();
 
   drawGlow(ctx, 0, 0, 30, '#f97316', 0.28);
 
@@ -2578,10 +3308,6 @@ function drawArmorer(
   ctx.save();
   ctx.translate(sx, sy);
   const bob = Math.sin(gameTime * 1.9 + npc.ph) * 1.3;
-  ctx.fillStyle = 'rgba(0,0,0,.42)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12.5, 13.5, 5.0, 0, 0, TAU);
-  ctx.fill();
 
   drawChibiNpcBase(ctx, {
     robeDark: '#1e3a8a',
@@ -2627,6 +3353,212 @@ function drawArmorer(
   ctx.restore();
 }
 
+export function drawNpcCutout(
+  ctx: CanvasRenderingContext2D,
+  npc: NpcEntity,
+  gameTime: number
+): void {
+  ctx.save();
+  if (npc.kind === 'merchant') {
+    const bob = Math.sin(gameTime * 1.8) * 1.4;
+    ctx.save();
+    ctx.translate(0, bob);
+    ctx.fillStyle = '#92400e';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.roundRect(6.5, -5.5, 8.2, 12.2, 3.2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(10.6, -1.8, 2.3, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    drawChibiNpcBase(ctx, {
+      robeDark: '#5b21b6',
+      robeLight: '#8b5cf6',
+      trimColor: '#fbbf24',
+      cloakColor: '#4c1d95',
+      tabardColor: '#78350f',
+      hairColor: '#92400e',
+      eyeColor: '#d97706',
+      hatStyle: 'merchant_cap',
+      bob,
+      gameTime,
+    });
+
+    ctx.save();
+    ctx.translate(-9.5, 0.5);
+    ctx.fillStyle = '#22c55e';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(0, 1.5, 2.6, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#bbf7d0';
+    ctx.fillRect(-1.0, -2.5, 2.0, 2.2);
+    ctx.restore();
+  } else if (npc.kind === 'elder') {
+    const bob = Math.sin(gameTime * 1.6 + npc.ph) * 1.3;
+    drawChibiNpcBase(ctx, {
+      robeDark: '#0f766e',
+      robeLight: '#14b8a6',
+      trimColor: '#fde68a',
+      cloakColor: '#134e4a',
+      tabardColor: '#f8fafc',
+      hairColor: '#e2e8f0',
+      eyeColor: '#0284c7',
+      longHair: true,
+      hatStyle: 'sage_beard',
+      bob,
+      gameTime,
+    });
+    ctx.save();
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(-12.2, -16, 2.8, 27);
+    ctx.strokeRect(-12.2, -16, 2.8, 27);
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(-10.8, -17.5, 3.4, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.arc(-11.6, -18.5, 1.15, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  } else if (npc.kind === 'awakening') {
+    const bob = Math.sin(gameTime * 2.2 + npc.ph) * 1.4;
+    drawChibiNpcBase(ctx, {
+      robeDark: '#0369a1',
+      robeLight: '#38bdf8',
+      trimColor: '#fde047',
+      cloakColor: '#0c4a6e',
+      tabardColor: '#f8fafc',
+      hairColor: '#bae6fd',
+      eyeColor: '#0284c7',
+      longHair: true,
+      hatStyle: 'halo_crown',
+      bob,
+      gameTime,
+    });
+    ctx.save();
+    ctx.translate(10.5, -2 + Math.sin(gameTime * 3.8) * 1.8);
+    ctx.fillStyle = '#fde047';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(0, 0, 2.7, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-0.8, -0.8, 0.95, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  } else if (npc.kind === 'blacksmith') {
+    const bob = Math.sin(gameTime * 2.0 + npc.ph) * 1.3;
+    drawChibiNpcBase(ctx, {
+      robeDark: '#9a3412',
+      robeLight: '#ea580c',
+      trimColor: '#fdba74',
+      cloakColor: '#431407',
+      tabardColor: '#57534e',
+      hairColor: '#5c2d16',
+      eyeColor: '#c2410c',
+      skinLight: '#f6cca6',
+      skinDark: '#dc9f72',
+      hatStyle: 'forge_goggles',
+      bob,
+      gameTime,
+    });
+    ctx.save();
+    ctx.translate(10.5, -2);
+    ctx.rotate(Math.sin(gameTime * 3) * 0.12);
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(-1.4, -7, 2.8, 16);
+    ctx.strokeRect(-1.4, -7, 2.8, 16);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.roundRect(-4.6, -12, 9.2, 6.0, 1.4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fb923c';
+    ctx.fillRect(-3.0, -9.8, 6.0, 1.5);
+    ctx.restore();
+  } else if (npc.kind === 'armorer') {
+    const bob = Math.sin(gameTime * 1.9 + npc.ph) * 1.3;
+    drawChibiNpcBase(ctx, {
+      robeDark: '#1e3a8a',
+      robeLight: '#3b82f6',
+      trimColor: '#93c5fd',
+      cloakColor: '#7f1d1d',
+      tabardColor: '#cbd5e1',
+      hairColor: '#475569',
+      eyeColor: '#2563eb',
+      hatStyle: 'knight_helm',
+      bob,
+      gameTime,
+    });
+    ctx.save();
+    ctx.translate(-10.2, 1.5);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(-4.2, -5.0);
+    ctx.lineTo(4.2, -5.0);
+    ctx.lineTo(4.2, 1.4);
+    ctx.quadraticCurveTo(0, 6.8, 0, 6.8);
+    ctx.quadraticCurveTo(-4.2, 2.8, -4.2, 1.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#2563eb';
+    ctx.beginPath();
+    ctx.arc(0, -1.0, 2.0, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  } else {
+    const bob = Math.sin(gameTime * 2.1 + npc.ph) * 1.4;
+    drawChibiNpcBase(ctx, {
+      robeDark: '#86198f',
+      robeLight: '#d946ef',
+      trimColor: '#fde047',
+      cloakColor: '#4a044e',
+      tabardColor: '#fae8ff',
+      hairColor: '#f0abfc',
+      eyeColor: '#c026d3',
+      longHair: true,
+      hatStyle: 'witch_hat',
+      bob,
+      gameTime,
+    });
+    ctx.save();
+    ctx.translate(10.8, -4 + Math.sin(gameTime * 4) * 2.2);
+    ctx.fillStyle = '#f0abfc';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(0, -4.6);
+    ctx.lineTo(3.6, 0);
+    ctx.lineTo(0, 4.6);
+    ctx.lineTo(-3.6, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 function drawUpgrader(
   ctx: CanvasRenderingContext2D,
   npc: NpcEntity,
@@ -2636,43 +3568,8 @@ function drawUpgrader(
 ): void {
   ctx.save();
   ctx.translate(sx, sy);
-  const bob = Math.sin(gameTime * 2.1 + npc.ph) * 1.4;
-  ctx.fillStyle = 'rgba(0,0,0,.42)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12.5, 13.5, 5.0, 0, 0, TAU);
-  ctx.fill();
-
   drawGlow(ctx, 0, 0, 30, '#d946ef', 0.28);
-
-  drawChibiNpcBase(ctx, {
-    robeDark: '#86198f',
-    robeLight: '#d946ef',
-    trimColor: '#fde047',
-    cloakColor: '#4a044e',
-    tabardColor: '#fae8ff',
-    hairColor: '#f0abfc',
-    eyeColor: '#c026d3',
-    longHair: true,
-    hatStyle: 'witch_hat',
-    bob,
-    gameTime,
-  });
-
-  // Orbiting starlight crystal
-  ctx.save();
-  ctx.translate(10.8, -4 + Math.sin(gameTime * 4) * 2.2);
-  ctx.fillStyle = '#f0abfc';
-  ctx.strokeStyle = '#0f172a';
-  ctx.lineWidth = 1.1;
-  ctx.beginPath();
-  ctx.moveTo(0, -4.6);
-  ctx.lineTo(3.6, 0);
-  ctx.lineTo(0, 4.6);
-  ctx.lineTo(-3.6, 0);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
+  drawNpcCutout(ctx, npc, gameTime);
 
   const label = npc.label || '星纹强化师';
   ctx.font = '700 10px system-ui,sans-serif';
@@ -2755,11 +3652,6 @@ function drawDeco(
   const isW2 = worldId === 'world2';
   if (dc.kind === 'tree') {
     const sway = Math.sin(gameTime * 1.15 + dc.ph) * 2.2;
-    // 影子
-    ctx.fillStyle = 'rgba(0,0,0,.3)';
-    ctx.beginPath();
-    ctx.ellipse(sx, sy + 8, 16, 7, 0, 0, TAU);
-    ctx.fill();
     // 树干
     ctx.fillStyle = isW2 ? '#291a24' : '#3b2a1a';
     ctx.fillRect(sx - 3, sy - 12, 6, 22);
@@ -2804,7 +3696,7 @@ function drawPlayerAfterimage(
   ctx.restore();
 }
 
-interface ChibiHeroLike {
+export interface ChibiHeroLike {
   classId: PlayerEntity['classId'];
   x: number;
   y: number;
@@ -2814,6 +3706,9 @@ interface ChibiHeroLike {
   walkPhase: number;
   swing: number;
   swingTotal: number;
+  swingDir?: 1 | -1;
+  comboStep?: number;
+  swingKind?: 'basic' | 'skill';
   cloak: number;
   invuln: number;
   dashTime: number;
@@ -2821,47 +3716,43 @@ interface ChibiHeroLike {
   shieldHp?: number;
 }
 
-function drawHeroAvatar(
+export function drawHeroCutout(
   ctx: CanvasRenderingContext2D,
   p: ChibiHeroLike,
-  cx: number,
-  cy: number,
-  gameTime: number
+  gameTime: number,
+  options?: { includeSwingSector?: boolean; includeAura?: boolean }
 ): void {
   const cls = CLASS_DEFS[p.classId];
-  const sx = p.x - cx;
-  const sy = p.y - cy;
   const stride = p.moving ? Math.sin(p.walkPhase) * 3.8 : 0;
   const bob = p.moving ? Math.abs(Math.cos(p.walkPhase)) * -2.2 : Math.sin(gameTime * 2.2) * 1.05;
   const isHidden = Boolean(cls.isHidden);
   const arch = cls.archetype;
+  const includeSwingSector = options?.includeSwingSector ?? false;
+  const includeAura = options?.includeAura ?? false;
 
-  ctx.fillStyle = 'rgba(0,0,0,.44)';
-  ctx.beginPath();
-  ctx.ellipse(sx, sy + p.r * 0.9, p.r * 0.92, p.r * 0.38, 0, 0, TAU);
-  ctx.fill();
-
-  // Hidden Class / Shield Aura
-  if (isHidden || (p.shieldHp && p.shieldHp > 0)) {
+  if (includeAura && (isHidden || (p.shieldHp && p.shieldHp > 0))) {
     const auraR = p.shieldHp && p.shieldHp > 0 ? 32 : 30;
-    drawGlow(ctx, sx, sy - 4, auraR, p.shieldHp && p.shieldHp > 0 ? '#38bdf8' : cls.accentColor, 0.32);
+    drawGlow(ctx, 0, -4, auraR, p.shieldHp && p.shieldHp > 0 ? '#38bdf8' : cls.accentColor, 0.32);
   }
 
-  // Attack swing sector arc
-  if (p.swing > 0) {
-    const a0 = p.facingAng - 1.18;
-    const a1 = p.facingAng + 1.18;
+  if (includeSwingSector && p.swing > 0) {
+    const dir = p.swingDir ?? 1;
+    const isFinisher = p.comboStep === 2;
+    const isSkill = p.swingKind === 'skill';
+    const sectorHalf = isSkill ? 1.38 : isFinisher ? 1.32 : 1.18;
+    const a0 = p.facingAng - sectorHalf * dir;
+    const a1 = p.facingAng + sectorHalf * dir;
     const reach =
-      cls.weaponKind === 'spear'
+      (cls.weaponKind === 'spear'
         ? 98
         : arch === 'tank' || arch === 'assassin' || isHidden
         ? 86
-        : 66;
-    ctx.globalAlpha = 0.36;
-    ctx.fillStyle = cls.accentColor;
+        : 66) * (isSkill ? 1.18 : isFinisher ? 1.12 : 1);
+    ctx.globalAlpha = isSkill ? 0.44 : isFinisher ? 0.42 : 0.34;
+    ctx.fillStyle = isSkill ? '#fde047' : cls.accentColor;
     ctx.beginPath();
-    ctx.moveTo(sx, sy);
-    ctx.arc(sx, sy, reach, a0, a1);
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, reach, Math.min(a0, a1), Math.max(a0, a1));
     ctx.closePath();
     ctx.fill();
     ctx.globalAlpha = 1;
@@ -2872,7 +3763,7 @@ function drawHeroAvatar(
   }
 
   ctx.save();
-  ctx.translate(sx, sy + bob);
+  ctx.translate(0, bob);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
@@ -2893,7 +3784,7 @@ function drawHeroAvatar(
     ctx.stroke();
   }
 
-  // Flowing Cape
+  // Flowing Cape with cel shadow fold + gold/accent edge hem
   ctx.fillStyle = cls.cloakColor;
   ctx.strokeStyle = ink;
   ctx.lineWidth = 1.4;
@@ -2909,6 +3800,26 @@ function drawHeroAvatar(
   ctx.quadraticCurveTo(12.5 - cw * 0.55, 6.5, 7.6, -5.0);
   ctx.closePath();
   ctx.fill();
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.25)';
+  ctx.beginPath();
+  ctx.moveTo(-8.8 + cw * 0.35, 6.5);
+  ctx.lineTo(8.8 - cw * 0.35, 6.5);
+  ctx.lineTo(7.8 - cw * 0.35, 13.0);
+  ctx.lineTo(-7.8 + cw * 0.35, 13.0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = ink;
+  ctx.beginPath();
+  ctx.moveTo(-7.6, -5.0);
+  ctx.quadraticCurveTo(-12.5 + cw * 0.55, 6.5, -7.8 + cw * 0.35, 13.0);
+  if (arch === 'assassin' || cls.weaponKind === 'scythe') {
+    ctx.lineTo(-2.5, 10.5);
+    ctx.lineTo(0, 14.2);
+    ctx.lineTo(2.5, 10.5);
+  }
+  ctx.lineTo(7.8 - cw * 0.35, 13.0);
+  ctx.quadraticCurveTo(12.5 - cw * 0.55, 6.5, 7.6, -5.0);
+  ctx.closePath();
   ctx.stroke();
 
   if (arch === 'healer' || arch === 'mage' || isHidden) {
@@ -2933,7 +3844,7 @@ function drawHeroAvatar(
     ctx.restore();
   }
 
-  // Boots
+  // Boots with cuffed trim & sole
   const leftBootY = 8.2 + stride * 0.55;
   const rightBootY = 8.2 - stride * 0.55;
   const bootFill = arch === 'tank' ? '#334155' : '#451a03';
@@ -2946,12 +3857,14 @@ function drawHeroAvatar(
     ctx.beginPath();
     ctx.roundRect(bx - 2.5, by - 0.8, 5.0, 5.6, 2.0);
     ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(bx - 2.1, by + 3.2, 4.2, 1.3);
     ctx.stroke();
     ctx.fillStyle = cls.helmColor;
     ctx.fillRect(bx - 1.8, by - 0.3, 3.6, 1.4);
   }
 
-  // Torso (cel-shaded)
+  // Torso (dual-tone cel-shaded with crisp lower skirt shadow & chest plate rim)
   ctx.fillStyle = cls.bodyHighlight;
   ctx.strokeStyle = ink;
   ctx.lineWidth = 1.45;
@@ -2965,9 +3878,29 @@ function drawHeroAvatar(
   ctx.quadraticCurveTo(-7.4, 0.5, -7.2, -5.2);
   ctx.closePath();
   ctx.fill();
+
+  ctx.fillStyle = cls.bodyColor;
+  ctx.beginPath();
+  ctx.moveTo(-6.4, 2.9);
+  ctx.lineTo(6.4, 2.9);
+  ctx.lineTo(8.8, 9.0);
+  ctx.quadraticCurveTo(0, 11.2, -8.8, 9.0);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = ink;
+  ctx.beginPath();
+  ctx.moveTo(-7.2, -5.2);
+  ctx.lineTo(7.2, -5.2);
+  ctx.quadraticCurveTo(7.4, 0.5, 6.2, 2.6);
+  ctx.lineTo(9.0, 9.2);
+  ctx.quadraticCurveTo(0, 11.4, -9.0, 9.2);
+  ctx.lineTo(-6.2, 2.6);
+  ctx.quadraticCurveTo(-7.4, 0.5, -7.2, -5.2);
+  ctx.closePath();
   ctx.stroke();
 
-  ctx.fillStyle = 'rgba(255,255,255,0.22)';
+  ctx.fillStyle = 'rgba(255,255,255,0.26)';
   ctx.beginPath();
   ctx.moveTo(-4.8, -4.6);
   ctx.lineTo(0, 1.8);
@@ -2984,6 +3917,9 @@ function drawHeroAvatar(
     ctx.lineTo(-3.3, 9.6);
     ctx.closePath();
     ctx.fill();
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 0.85;
+    ctx.stroke();
   }
 
   // Belt
@@ -2997,7 +3933,7 @@ function drawHeroAvatar(
   ctx.fill();
   ctx.stroke();
 
-  // Shoulder Pauldrons
+  // Shoulder Pauldrons with metallic rim highlight
   for (const side of [-1, 1]) {
     ctx.save();
     ctx.translate(side * 7.8, -2.5);
@@ -3008,6 +3944,11 @@ function drawHeroAvatar(
     ctx.beginPath();
     ctx.ellipse(0, 0, arch === 'tank' ? 3.8 : 3.1, arch === 'tank' ? 3.2 : 2.7, 0, 0, TAU);
     ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.48)';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(0, -0.3, arch === 'tank' ? 2.4 : 1.9, Math.PI * 1.1, Math.PI * 1.9);
     ctx.stroke();
     ctx.restore();
   }
@@ -3196,7 +4137,9 @@ function drawHeroAvatar(
   // Front Gauntlet & Sleek Detailed Weapons (All 12 WeaponKind archetypes)
   const total = p.swingTotal || 0.24;
   const swProg = p.swing > 0 ? 1 - p.swing / total : 0;
-  const sw = p.facingAng + (p.swing > 0 ? swProg * 1.85 - 0.92 : 0);
+  const swingDir = p.swingDir ?? 1;
+  const swingSpan = p.swingKind === 'skill' ? 1.32 : p.comboStep === 2 ? 1.22 : 0.94;
+  const sw = p.facingAng + (p.swing > 0 ? swingDir * (swProg * swingSpan * 2 - swingSpan) : 0);
   ctx.save();
   ctx.rotate(sw);
   ctx.strokeStyle = ink;
@@ -3531,11 +4474,13 @@ function drawHeroAvatar(
 
   // Luminous weapon slash trail when attacking
   if (p.swing > 0) {
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 2.6;
-    ctx.globalAlpha = clamp(1 - swProg * 0.7, 0.2, 0.85);
+    const isSkill = p.swingKind === 'skill';
+    const isFinisher = p.comboStep === 2;
+    ctx.strokeStyle = isSkill || isFinisher ? '#fde047' : accent;
+    ctx.lineWidth = isSkill ? 3.4 : isFinisher ? 3.0 : 2.6;
+    ctx.globalAlpha = clamp(1 - swProg * 0.7, 0.2, 0.9);
     ctx.beginPath();
-    ctx.arc(4, 0, 26, -0.75, 0.75);
+    ctx.arc(4, 0, isSkill ? 31 : isFinisher ? 29 : 26, -0.82, 0.82);
     ctx.stroke();
     ctx.globalAlpha = 1;
   }
@@ -3543,14 +4488,13 @@ function drawHeroAvatar(
 
   ctx.restore();
 
-  // Active Protective Shield Barrier Ring
   if (p.shieldHp && p.shieldHp > 0) {
     ctx.save();
     ctx.strokeStyle = 'rgba(56,189,248,0.85)';
     ctx.fillStyle = 'rgba(56,189,248,0.14)';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(sx, sy - 3, p.r + 8, 0, TAU);
+    ctx.arc(0, -3, p.r + 8, 0, TAU);
     ctx.fill();
     ctx.stroke();
     ctx.restore();
@@ -3560,10 +4504,23 @@ function drawHeroAvatar(
     ctx.globalAlpha = p.hurtFlash * 1.4;
     ctx.fillStyle = '#ef4444';
     ctx.beginPath();
-    ctx.arc(sx, sy, p.r + 4, 0, TAU);
+    ctx.arc(0, 0, p.r + 4, 0, TAU);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
+}
+
+function drawHeroAvatar(
+  ctx: CanvasRenderingContext2D,
+  p: ChibiHeroLike,
+  cx: number,
+  cy: number,
+  gameTime: number
+): void {
+  ctx.save();
+  ctx.translate(p.x - cx, p.y - cy);
+  drawHeroCutout(ctx, p, gameTime, { includeSwingSector: true, includeAura: true });
+  ctx.restore();
 }
 
 function drawPlayer(
@@ -3586,10 +4543,14 @@ const remoteHeroScratch: ChibiHeroLike = {
   walkPhase: 0,
   swing: 0,
   swingTotal: 0.24,
+  swingDir: 1,
+  comboStep: 0,
+  swingKind: 'basic',
   cloak: 0,
   invuln: 0,
   dashTime: 0,
   hurtFlash: 0,
+  shieldHp: 0,
 };
 
 function drawRemotePlayer(
@@ -3618,6 +4579,14 @@ function drawRemotePlayer(
   remoteHeroScratch.walkPhase = rp.walkPhase;
   remoteHeroScratch.swing = rp.swing;
   remoteHeroScratch.swingTotal = rp.swingTotal || 0.24;
+  remoteHeroScratch.swingDir = rp.swingDir ?? 1;
+  remoteHeroScratch.comboStep = rp.comboStep ?? 0;
+  remoteHeroScratch.swingKind = rp.swingKind ?? 'basic';
+  remoteHeroScratch.cloak = rp.cloak ?? 0;
+  remoteHeroScratch.invuln = rp.invuln ?? 0;
+  remoteHeroScratch.dashTime = rp.dashTime ?? 0;
+  remoteHeroScratch.hurtFlash = rp.hurtFlash ?? 0;
+  remoteHeroScratch.shieldHp = rp.shieldHp ?? 0;
   drawPlayer(ctx, remoteHeroScratch, cx, cy, gameTime);
 
   // Remote Player Name Tag & HP Bar
@@ -3639,6 +4608,13 @@ function drawRemotePlayer(
   ctx.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
   ctx.fillStyle = ratio > 0.5 ? '#22c55e' : ratio > 0.25 ? '#f59e0b' : '#ef4444';
   ctx.fillRect(barX, barY, barW * ratio, barH);
+  if ((rp.shieldHp ?? 0) > 0 && rp.maxHp > 0) {
+    const shieldRatio = clamp((rp.shieldHp ?? 0) / rp.maxHp, 0.08, 1);
+    ctx.fillStyle = 'rgba(2,6,23,0.85)';
+    ctx.fillRect(barX - 1, barY + barH + 1, barW + 2, 3);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(barX, barY + barH + 1.5, barW * shieldRatio, 2);
+  }
   ctx.restore();
 }
 
@@ -3646,45 +4622,65 @@ function renderWeatherOverlayAndParticles(
   ctx: CanvasRenderingContext2D,
   state: RenderState,
   cx: number,
-  cy: number
+  cy: number,
+  weatherVisuals: EffectiveWeatherVisuals,
+  quality: RenderQualityBudget
 ): void {
-  const weather = state.weather;
-  if (!weather || weather.kind === 'clear') return;
   const { vw, vh, gameTime, lightningFlash = 0 } = state;
+  const w = weatherVisuals.weights;
+  const rainWeight = w.drizzle + w.thunderstorm;
+  const stormShare = rainWeight > 0.01 ? clamp(w.thunderstorm / rainWeight, 0, 1) : 0;
+  const snowWeight = w.snow;
+  const fogWeight = w.fog;
+
+  if (
+    weatherVisuals.overlayAlpha <= 0.005 &&
+    rainWeight <= 0.01 &&
+    snowWeight <= 0.01 &&
+    fogWeight <= 0.01
+  ) {
+    lastLightningFlashVal = 0;
+    return;
+  }
 
   ctx.save();
-  // 1. 大气染色覆盖层
-  if (weather.overlayTint && weather.overlayTint !== 'rgba(0, 0, 0, 0)') {
-    ctx.fillStyle = weather.overlayTint;
+  // 1. 平滑过渡的大气染色覆盖层
+  if (weatherVisuals.overlayAlpha > 0.005) {
+    const [or, og, ob] = weatherVisuals.overlayRgb;
+    ctx.fillStyle = `rgba(${or}, ${og}, ${ob}, ${weatherVisuals.overlayAlpha.toFixed(3)})`;
     ctx.fillRect(0, 0, vw, vh);
   }
 
-  const kind = weather.kind;
-  if (kind === 'drizzle' || kind === 'thunderstorm') {
-    const isStorm = kind === 'thunderstorm';
+  const particleScale = quality.weatherParticleScale;
+  if (particleScale <= 0) {
+    ctx.restore();
+    return;
+  }
+
+  if (rainWeight > 0.02) {
     const fogPuff = ensureFogPuffSprite();
 
     // 低空流动湿气薄雾（强化雨幕纵深感）
-    const mistCount = isStorm ? 8 : 5;
+    const mistCount = Math.max(1, Math.round(lerp(5, 8, stormShare) * Math.min(1.2, particleScale)));
     for (let i = 0; i < mistCount; i++) {
-      const rw = (isStorm ? 260 : 210) + ((i * 67) % 110);
+      const rw = lerp(210, 260, stormShare) + ((i * 67) % 110);
       const rh = rw * 0.46;
-      const speedX = (isStorm ? -68 : -28) - (i % 3) * 10;
+      const speedX = lerp(-28, -68, stormShare) - (i % 3) * 10;
       const xRaw = i * 245 + gameTime * speedX - cx * 0.22;
       const yRaw = ((i * 157) % Math.max(160, vh)) + Math.sin(gameTime * 0.6 + i) * 14 - cy * 0.14;
       const sx = ((xRaw % (vw + rw)) + (vw + rw)) % (vw + rw) - rw * 0.5;
       const sy = ((yRaw % (vh + rh)) + (vh + rh)) % (vh + rh) - rh * 0.5;
-      ctx.globalAlpha = isStorm ? 0.1 : 0.065;
+      ctx.globalAlpha = lerp(0.065, 0.1, stormShare) * rainWeight;
       ctx.drawImage(fogPuff, sx - rw / 2, sy - rh / 2, rw, rh);
     }
     ctx.globalAlpha = 1;
 
     // 远景微雨丝层
-    const bgCount = isStorm ? 64 : 42;
-    const bgFall = isStorm ? 640 : 420;
-    const bgWind = isStorm ? -175 : -88;
-    const bgLen = isStorm ? 14 : 9;
-    ctx.strokeStyle = isStorm ? 'rgba(147, 197, 253, 0.28)' : 'rgba(147, 197, 253, 0.22)';
+    const bgCount = Math.round(lerp(42, 64, stormShare) * particleScale);
+    const bgFall = lerp(420, 640, stormShare);
+    const bgWind = lerp(-88, -175, stormShare);
+    const bgLen = lerp(9, 14, stormShare);
+    ctx.strokeStyle = `rgba(147, 197, 253, ${(lerp(0.22, 0.28, stormShare) * rainWeight).toFixed(3)})`;
     ctx.lineWidth = 0.9;
     ctx.lineCap = 'round';
     ctx.beginPath();
@@ -3702,13 +4698,13 @@ function renderWeatherOverlayAndParticles(
     ctx.stroke();
 
     // 近景主雨幕（双色拖尾+高光雨滴尖端）
-    const fgCount = isStorm ? 72 : 46;
-    const fallSpeed = isStorm ? 940 : 630;
-    const windDrift = isStorm ? -265 : -132;
-    const streakLen = isStorm ? 25 : 16;
+    const fgCount = Math.round(lerp(46, 72, stormShare) * particleScale);
+    const fallSpeed = lerp(630, 940, stormShare);
+    const windDrift = lerp(-132, -265, stormShare);
+    const streakLen = lerp(16, 25, stormShare);
     const dxTail = windDrift * (streakLen / fallSpeed);
-    ctx.strokeStyle = isStorm ? 'rgba(186, 230, 253, 0.56)' : 'rgba(186, 230, 253, 0.44)';
-    ctx.lineWidth = isStorm ? 1.55 : 1.15;
+    ctx.strokeStyle = `rgba(186, 230, 253, ${(lerp(0.44, 0.56, stormShare) * rainWeight).toFixed(3)})`;
+    ctx.lineWidth = lerp(1.15, 1.55, stormShare);
     ctx.beginPath();
     for (let i = 0; i < fgCount; i++) {
       const seedA = (i * 1973 + 41) % 997;
@@ -3724,8 +4720,8 @@ function renderWeatherOverlayAndParticles(
     ctx.stroke();
 
     // 雨滴尖端高光
-    ctx.strokeStyle = isStorm ? 'rgba(240, 249, 255, 0.72)' : 'rgba(224, 242, 254, 0.55)';
-    ctx.lineWidth = isStorm ? 1.3 : 1.0;
+    ctx.strokeStyle = `rgba(232, 246, 255, ${(lerp(0.55, 0.72, stormShare) * rainWeight).toFixed(3)})`;
+    ctx.lineWidth = lerp(1.0, 1.3, stormShare);
     ctx.beginPath();
     for (let i = 0; i < fgCount; i += 2) {
       const seedA = (i * 1973 + 41) % 997;
@@ -3741,22 +4737,22 @@ function renderWeatherOverlayAndParticles(
     ctx.stroke();
 
     // 地面水花溅起涟漪 + 弹跳微水珠
-    const splashCount = isStorm ? 20 : 10;
-    ctx.strokeStyle = isStorm ? 'rgba(224, 242, 254, 0.48)' : 'rgba(186, 230, 253, 0.36)';
+    const splashCount = Math.round(lerp(10, 20, stormShare) * particleScale);
+    ctx.strokeStyle = `rgba(212, 238, 254, ${(lerp(0.36, 0.48, stormShare) * rainWeight).toFixed(3)})`;
     ctx.lineWidth = 1;
     for (let i = 0; i < splashCount; i++) {
-      const phase = (gameTime * (isStorm ? 2.7 : 1.95) + i * 0.37) % 1;
-      const bucket = Math.floor(gameTime * (isStorm ? 2.7 : 1.95) + i * 0.37);
+      const phase = (gameTime * lerp(1.95, 2.7, stormShare) + i * 0.37) % 1;
+      const bucket = Math.floor(gameTime * lerp(1.95, 2.7, stormShare) + i * 0.37);
       const rx = ((i * 211 + bucket * 73) % Math.max(120, vw - 40)) + 20;
       const ry = ((i * 167 + bucket * 53) % Math.max(120, vh - 40)) + 20;
-      const rad = 2 + phase * (isStorm ? 11.5 : 7.5);
-      ctx.globalAlpha = (1 - phase) * 0.56;
+      const rad = 2 + phase * lerp(7.5, 11.5, stormShare);
+      ctx.globalAlpha = (1 - phase) * 0.56 * rainWeight;
       ctx.beginPath();
       ctx.ellipse(rx, ry, rad, rad * 0.38, 0, 0, TAU);
       ctx.stroke();
       if (phase < 0.45) {
-        const hop = Math.sin((phase / 0.45) * Math.PI) * (isStorm ? 6 : 4);
-        ctx.fillStyle = 'rgba(224, 242, 254, 0.65)';
+        const hop = Math.sin((phase / 0.45) * Math.PI) * lerp(4, 6, stormShare);
+        ctx.fillStyle = `rgba(224, 242, 254, ${(0.65 * rainWeight).toFixed(3)})`;
         ctx.fillRect(rx - 2 - phase * 6, ry - hop, 1.5, 1.5);
         ctx.fillRect(rx + 2 + phase * 6, ry - hop * 0.85, 1.5, 1.5);
       }
@@ -3764,19 +4760,19 @@ function renderWeatherOverlayAndParticles(
     ctx.globalAlpha = 1;
 
     // 雷暴闪电光爆 + 分支闪电弧
-    if (isStorm) {
+    if (w.thunderstorm > 0.2) {
       if (lightningFlash > lastLightningFlashVal + 0.25) {
         lightningBoltSeed = ((lightningBoltSeed * 1664525 + 1013904223) >>> 0) || 1;
       }
       lastLightningFlashVal = lightningFlash;
       if (lightningFlash > 0.01) {
-        const boltAlpha = clamp(lightningFlash * 1.15, 0, 0.95);
+        const boltAlpha = clamp(lightningFlash * 1.15 * w.thunderstorm, 0, 0.95);
         const startX = ((lightningBoltSeed % 70) / 100 + 0.15) * vw;
         const skyGlow = getGlowSprite('#dbeafe');
-        ctx.globalAlpha = clamp(lightningFlash * 0.55, 0, 0.55);
+        ctx.globalAlpha = clamp(lightningFlash * 0.55 * w.thunderstorm, 0, 0.55);
         ctx.drawImage(skyGlow, startX - 240, -140, 480, 360);
 
-        ctx.fillStyle = `rgba(219, 234, 254, ${clamp(lightningFlash * 0.32, 0, 0.32).toFixed(3)})`;
+        ctx.fillStyle = `rgba(219, 234, 254, ${clamp(lightningFlash * 0.32 * w.thunderstorm, 0, 0.32).toFixed(3)})`;
         ctx.fillRect(0, 0, vw, vh);
 
         if (lightningFlash > 0.14) {
@@ -3798,7 +4794,6 @@ function renderWeatherOverlayAndParticles(
             for (let s = 1; s < pts.length; s++) {
               ctx.lineTo(pts[s].x, pts[s].y);
             }
-            // 闪电分支
             for (let b = 2; b <= 5; b += 3) {
               const bp = pts[b];
               const dir = b % 2 === 0 ? 1 : -1;
@@ -3826,11 +4821,14 @@ function renderWeatherOverlayAndParticles(
     } else {
       lastLightningFlashVal = 0;
     }
-  } else if (kind === 'snow') {
+  } else {
+    lastLightningFlashVal = 0;
+  }
+
+  if (snowWeight > 0.02) {
     const fogPuff = ensureFogPuffSprite();
     const snowGlow = getGlowSprite('#e0f2fe');
 
-    // 地面低空冰雾层
     for (let i = 0; i < 6; i++) {
       const rw = 220 + ((i * 53) % 90);
       const rh = rw * 0.42;
@@ -3838,13 +4836,13 @@ function renderWeatherOverlayAndParticles(
       const yRaw = ((i * 149) % Math.max(160, vh)) + Math.sin(gameTime * 0.5 + i) * 16 - cy * 0.1;
       const sx = ((xRaw % (vw + rw)) + (vw + rw)) % (vw + rw) - rw * 0.5;
       const sy = ((yRaw % (vh + rh)) + (vh + rh)) % (vh + rh) - rh * 0.5;
-      ctx.globalAlpha = 0.075;
+      ctx.globalAlpha = 0.075 * snowWeight;
       ctx.drawImage(fogPuff, sx - rw / 2, sy - rh / 2, rw, rh);
     }
 
-    // 远景微雪尘
     ctx.fillStyle = '#e0f2fe';
-    for (let i = 0; i < 46; i++) {
+    const farSnow = Math.round(46 * particleScale);
+    for (let i = 0; i < farSnow; i++) {
       const sA = (i * 1277 + 13) % 997;
       const sB = (i * 2341 + 59) % 991;
       const sway = Math.sin(gameTime * 1.1 + i) * 12;
@@ -3852,14 +4850,14 @@ function renderWeatherOverlayAndParticles(
       const yRaw = sB * 2.0 + gameTime * 48 - cy * 0.14;
       const sx = ((xRaw % (vw + 30)) + (vw + 30)) % (vw + 30) - 15;
       const sy = ((yRaw % (vh + 30)) + (vh + 30)) % (vh + 30) - 15;
-      ctx.globalAlpha = 0.36;
+      ctx.globalAlpha = 0.36 * snowWeight;
       ctx.beginPath();
       ctx.arc(sx, sy, 1.2, 0, TAU);
       ctx.fill();
     }
 
-    // 中景柔光雪片
-    for (let i = 0; i < 34; i++) {
+    const midSnow = Math.round(34 * particleScale);
+    for (let i = 0; i < midSnow; i++) {
       const seedA = (i * 1429 + 19) % 997;
       const seedB = (i * 2791 + 73) % 991;
       const depth = 0.8 + (seedA % 4) * 0.18;
@@ -3869,20 +4867,20 @@ function renderWeatherOverlayAndParticles(
       const sx = ((xRaw % (vw + 40)) + (vw + 40)) % (vw + 40) - 20;
       const sy = ((yRaw % (vh + 40)) + (vh + 40)) % (vh + 40) - 20;
       const r = 1.6 + depth * 1.1;
-      ctx.globalAlpha = 0.22 * depth;
+      ctx.globalAlpha = 0.22 * depth * snowWeight;
       ctx.drawImage(snowGlow, sx - r * 3, sy - r * 3, r * 6, r * 6);
-      ctx.globalAlpha = 0.58 + depth * 0.22;
+      ctx.globalAlpha = (0.58 + depth * 0.22) * snowWeight;
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
       ctx.arc(sx, sy, r, 0, TAU);
       ctx.fill();
     }
 
-    // 近景旋转六角冰晶雪花
+    const nearCrystal = Math.round(10 * particleScale);
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
     ctx.lineWidth = 1.15;
     ctx.lineCap = 'round';
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < nearCrystal; i++) {
       const sA = (i * 1741 + 31) % 997;
       const sB = (i * 3011 + 83) % 991;
       const sway = Math.sin(gameTime * 1.7 + i * 1.3) * 28;
@@ -3892,7 +4890,7 @@ function renderWeatherOverlayAndParticles(
       const sy = ((yRaw % (vh + 60)) + (vh + 60)) % (vh + 60) - 30;
       const rad = 4.2 + (i % 3) * 1.1;
       const rot = gameTime * (0.9 + (i % 3) * 0.35) + i;
-      ctx.globalAlpha = 0.72;
+      ctx.globalAlpha = 0.72 * snowWeight;
       ctx.beginPath();
       for (let arm = 0; arm < 3; arm++) {
         const a = rot + (arm * Math.PI) / 3;
@@ -3904,15 +4902,16 @@ function renderWeatherOverlayAndParticles(
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
-  } else if (kind === 'fog') {
-    // 1. 屏幕边缘浓雾渐变纱幔（保持屏幕中心战斗区视野清晰）
+  }
+
+  if (fogWeight > 0.02) {
+    ctx.globalAlpha = fogWeight;
     ctx.drawImage(ensureFogEdgeVeilCanvas(), 0, 0, vw, vh);
 
-    // 2. 双层径向柔边云雾团（彻底替代生硬纯色椭圆）
     const fogPuff = ensureFogPuffSprite();
-    const mistCount = 18;
+    const mistCount = Math.round(18 * Math.min(1.25, particleScale));
     for (let i = 0; i < mistCount; i++) {
-      const farLayer = i < 10;
+      const farLayer = i < Math.floor(mistCount * 0.55);
       const rw = (farLayer ? 260 : 210) + ((i * 71) % 140);
       const rh = rw * (farLayer ? 0.5 : 0.46);
       const speedX = (farLayer ? 15 : 28) + (i % 4) * 7;
@@ -3924,20 +4923,20 @@ function renderWeatherOverlayAndParticles(
         cy * (parallax * 0.7);
       const sx = ((xRaw % (vw + rw)) + (vw + rw)) % (vw + rw) - rw * 0.5;
       const sy = ((yRaw % (vh + rh)) + (vh + rh)) % (vh + rh) - rh * 0.5;
-      ctx.globalAlpha = farLayer ? 0.18 + (i % 3) * 0.03 : 0.14 + (i % 3) * 0.025;
+      ctx.globalAlpha = (farLayer ? 0.18 + (i % 3) * 0.03 : 0.14 + (i % 3) * 0.025) * fogWeight;
       ctx.drawImage(fogPuff, sx - rw / 2, sy - rh / 2, rw, rh);
     }
 
-    // 3. 迷雾微光孢子/水汽光斑
     const mistGlow = getGlowSprite('#e2e8f0');
-    for (let i = 0; i < 26; i++) {
+    const sporeCount = Math.round(26 * particleScale);
+    for (let i = 0; i < sporeCount; i++) {
       const xRaw = i * 193 + gameTime * (24 + (i % 5) * 6) - cx * 0.34;
       const yRaw =
         ((i * 157) % Math.max(120, vh)) + Math.cos(gameTime * 0.8 + i) * 18 - cy * 0.2;
       const sx = ((xRaw % (vw + 30)) + (vw + 30)) % (vw + 30) - 15;
       const sy = ((yRaw % (vh + 30)) + (vh + 30)) % (vh + 30) - 15;
       const r = 5 + (i % 4) * 2;
-      ctx.globalAlpha = 0.18 + 0.1 * Math.sin(gameTime * 1.8 + i);
+      ctx.globalAlpha = (0.18 + 0.1 * Math.sin(gameTime * 1.8 + i)) * fogWeight;
       ctx.drawImage(mistGlow, sx - r, sy - r, r * 2, r * 2);
     }
     ctx.globalAlpha = 1;
@@ -3966,28 +4965,24 @@ function drawMob(
   const ox = Math.cos(la) * lunge;
   const oy = Math.sin(la) * lunge;
   const eliteDef = m.isElite && m.eliteAffix ? ELITE_AFFIX_DEFS[m.eliteAffix] : null;
-
-  ctx.fillStyle = 'rgba(0,0,0,.4)';
-  ctx.beginPath();
-  ctx.ellipse(sx, sy + m.r * 0.8, m.r * 0.95, m.r * 0.42, 0, 0, TAU);
-  ctx.fill();
+  const visSc = getMonsterSpriteScale(m.r);
 
   // 精英词缀地面光环与环绕粒子特效
   if (eliteDef) {
     const pulse = 0.72 + Math.sin(gameTime * 4.5 + m.phase) * 0.25;
-    drawGlow(ctx, sx, sy, m.r * 2.45, eliteDef.glowColor, 0.36 * pulse);
+    drawGlow(ctx, sx, sy, 28 * visSc, eliteDef.glowColor, 0.36 * pulse);
     ctx.save();
-    ctx.translate(sx, sy + m.r * 0.42);
+    ctx.translate(sx, sy + 12.5 * visSc);
     ctx.strokeStyle = eliteDef.color;
     ctx.globalAlpha = 0.65 * pulse;
     ctx.lineWidth = 2.0;
     ctx.beginPath();
-    ctx.ellipse(0, 0, m.r * 1.48, m.r * 0.66, 0, 0, TAU);
+    ctx.ellipse(0, 0, 21 * visSc, 9.2 * visSc, 0, 0, TAU);
     ctx.stroke();
     ctx.setLineDash([5, 5]);
     ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.ellipse(0, 0, m.r * 1.72, m.r * 0.78, gameTime * 1.4, 0, TAU);
+    ctx.ellipse(0, 0, 24.5 * visSc, 10.8 * visSc, gameTime * 1.4, 0, TAU);
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.restore();
@@ -3999,112 +4994,37 @@ function drawMob(
   const flash = m.hitFlash > 0;
   // 外发光（预烘焙光晕精灵，避免每怪每帧 createRadialGradient）
   if (!flash) {
-    drawGlow(ctx, 0, 0, m.r * 1.6, eliteDef ? eliteDef.color : m.color, eliteDef ? 0.44 : 0.34);
-  }
-  // 身体（保留发光与渐变，同时按 10 种形态特征绘出差异化轮廓）
-  if (m.trait === 'spider') {
-    ctx.strokeStyle = flash ? '#fff' : '#1e293b';
-    ctx.lineWidth = 2.2;
-    for (let s = -1; s <= 1; s++) {
-      const yOff = s * 4.5;
-      ctx.beginPath();
-      ctx.moveTo(-m.r * 0.6, yOff);
-      ctx.lineTo(-m.r * 1.45, yOff - 3);
-      ctx.moveTo(m.r * 0.6, yOff);
-      ctx.lineTo(m.r * 1.45, yOff - 3);
-      ctx.stroke();
-    }
-  } else if (m.trait === 'winged') {
-    const flap = Math.sin(m.phase * 3) * 4;
-    if (!flash) ctx.globalAlpha = 0.8;
-    ctx.fillStyle = flash ? '#fff' : m.color;
-    ctx.beginPath();
-    ctx.moveTo(-m.r * 0.5, 0);
-    ctx.lineTo(-m.r * 1.6, -8 + flap);
-    ctx.lineTo(-m.r * 0.7, 5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(m.r * 0.5, 0);
-    ctx.lineTo(m.r * 1.6, -8 + flap);
-    ctx.lineTo(m.r * 0.7, 5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.globalAlpha = 1;
+    drawGlow(ctx, 0, -2 * visSc, 22 * visSc, eliteDef ? eliteDef.color : m.color, eliteDef ? 0.42 : 0.3);
   }
 
-  ctx.fillStyle = flash ? '#fff' : m.freezeTimer > 0 ? '#67e8f9' : m.color;
-  ctx.beginPath();
-  ctx.arc(0, 0, m.r, 0, TAU);
-  ctx.fill();
-  if (eliteDef && !flash) {
-    ctx.strokeStyle = eliteDef.color;
-    ctx.lineWidth = 2.2;
-    ctx.stroke();
-  }
-  ctx.fillStyle = flash ? '#fff' : 'rgba(255,255,255,.25)';
-  ctx.beginPath();
-  ctx.arc(0, -m.r * 0.22, m.r * 0.66, 0, TAU);
-  ctx.fill();
+  // 全 67 种魔物专属英雄/首领比例手绘造型
+  drawMonsterSprite(ctx, {
+    name: m.name,
+    r: m.r,
+    color: m.color,
+    phase: m.phase,
+    gameTime,
+    facingAng: la,
+    flash,
+    frozen: m.freezeTimer > 0,
+  });
 
-  // 形态细节装饰
-  if (!flash) {
-    if (m.trait === 'beast') {
-      ctx.fillStyle = m.color;
-      ctx.beginPath();
-      ctx.moveTo(-m.r * 0.65, -m.r * 0.45);
-      ctx.lineTo(-m.r * 0.85, -m.r * 1.15);
-      ctx.lineTo(-m.r * 0.2, -m.r * 0.85);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(m.r * 0.65, -m.r * 0.45);
-      ctx.lineTo(m.r * 0.85, -m.r * 1.15);
-      ctx.lineTo(m.r * 0.2, -m.r * 0.85);
-      ctx.fill();
-    } else if (m.trait === 'flora') {
-      ctx.fillStyle = '#4ade80';
-      ctx.beginPath();
-      ctx.ellipse(-5, -m.r - 2, 5, 3, -0.5, 0, TAU);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.ellipse(5, -m.r - 2, 5, 3, 0.5, 0, TAU);
-      ctx.fill();
-    } else if (m.trait === 'construct') {
-      ctx.strokeStyle = 'rgba(15,23,42,0.55)';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(-m.r * 0.9, -m.r * 0.5, m.r * 1.8, m.r * 1.1);
-    } else if (m.trait === 'undead' || m.trait === 'void') {
-      ctx.strokeStyle = m.trait === 'void' ? '#e879f9' : '#e2e8f0';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(0, 0, m.r * 1.22, 0, Math.PI);
-      ctx.stroke();
-    }
-  }
-
-  // 眼睛
-  const ex = Math.cos(la) * m.r * 0.28;
-  const ey = Math.sin(la) * m.r * 0.22;
-  ctx.fillStyle = flash ? '#000' : eliteDef ? '#fef08a' : '#111827';
-  ctx.beginPath();
-  ctx.arc(ex - m.r * 0.26, ey - m.r * 0.12, m.r * 0.15, 0, TAU);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(ex + m.r * 0.26, ey - m.r * 0.12, m.r * 0.15, 0, TAU);
-  ctx.fill();
-
-  // 眩晕 / 冰冻提示环
+  // 眩晕 / 冰冻状态叠加特效
   if (m.stunTimer > 0) {
     ctx.strokeStyle = '#fde047';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.ellipse(0, -m.r - 4, m.r * 0.7, 3.5, 0, 0, TAU);
+    ctx.ellipse(0, -24 * visSc, 10 * visSc, 3.8, 0, 0, TAU);
     ctx.stroke();
   } else if (m.freezeTimer > 0) {
     ctx.strokeStyle = '#a5f3fc';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.arc(0, 0, m.r + 3, 0, TAU);
+    ctx.moveTo(0, -24 * visSc);
+    ctx.lineTo(16 * visSc, -2 * visSc);
+    ctx.lineTo(0, 17 * visSc);
+    ctx.lineTo(-16 * visSc, -2 * visSc);
+    ctx.closePath();
     ctx.stroke();
   }
 
@@ -4112,62 +5032,94 @@ function drawMob(
   if (eliteDef) {
     for (let k = 0; k < 3; k++) {
       const oa = gameTime * (m.eliteAffix === 'swift' ? 4.8 : 2.6) + (k * TAU) / 3;
-      const oxOrb = Math.cos(oa) * (m.r + 7);
-      const oyOrb = Math.sin(oa) * (m.r * 0.55 + 3);
+      const oxOrb = Math.cos(oa) * (18 * visSc + 4);
+      const oyOrb = Math.sin(oa) * (9.5 * visSc + 2);
       ctx.fillStyle = eliteDef.glowColor;
       ctx.beginPath();
-      ctx.arc(oxOrb, oyOrb, 2.4, 0, TAU);
+      ctx.arc(oxOrb, oyOrb, 2.5, 0, TAU);
       ctx.fill();
     }
+    const crownY = -24.5 * visSc;
     ctx.fillStyle = eliteDef.color;
     ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
-    ctx.moveTo(-6, -m.r - 3);
-    ctx.lineTo(-4, -m.r - 10);
-    ctx.lineTo(0, -m.r - 6);
-    ctx.lineTo(4, -m.r - 10);
-    ctx.lineTo(6, -m.r - 3);
+    ctx.moveTo(-6.5, crownY);
+    ctx.lineTo(-4.5, crownY - 7.5);
+    ctx.lineTo(0, crownY - 3.2);
+    ctx.lineTo(4.5, crownY - 7.5);
+    ctx.lineTo(6.5, crownY);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
   } else if (m.level >= 5) {
     ctx.fillStyle = 'rgba(251,191,36,.95)';
     ctx.beginPath();
-    ctx.arc(0, -m.r - 3, 3, 0, TAU);
+    ctx.arc(0, -24.2 * visSc, 2.8, 0, TAU);
     ctx.fill();
   }
   ctx.restore();
 
-  // 血条与名称前缀（精英怪物常驻显示词缀前缀与血条）
-  if (eliteDef || m.hpBarTimer > 0 || m.hp < m.maxHp) {
-    const w = Math.max(m.r * 2.4, eliteDef ? 44 : 28);
-    const hx = sx - w / 2;
-    const hy = sy - m.r - (eliteDef ? 20 : 15);
-    ctx.fillStyle = 'rgba(0,0,0,.78)';
-    ctx.fillRect(hx - 1, hy - 1, w + 2, eliteDef ? 7 : 6);
-    ctx.fillStyle = eliteDef ? eliteDef.color : '#ef4444';
-    ctx.fillRect(hx, hy, w * clamp(m.hp / m.maxHp, 0, 1), eliteDef ? 5 : 4);
-    ctx.font = eliteDef ? '900 11px system-ui,sans-serif' : '700 10px system-ui,sans-serif';
+  // 全怪物统一常驻显示名称、等级、血条与当前血量数值
+  if (m.hp > 0) {
+    const np = getMobNameplateMetrics({
+      r: m.r,
+      hp: m.hp,
+      maxHp: m.maxHp,
+      isElite: Boolean(eliteDef),
+    });
+    ctx.save();
     ctx.textAlign = 'center';
+    ctx.font = '700 8.5px system-ui,sans-serif';
+    const measuredHpW = ctx.measureText(np.hpText).width + 12;
+    const w = Math.max(np.barW, measuredHpW);
+    const barH = np.barH;
+    const hx = sx - w / 2;
+    const hy = sy - np.topOffset;
+
+    // 名称与等级（粗黑描边保证在草地/沙地/雪地/暗夜地牢均清晰可读）
+    ctx.font = eliteDef ? '900 11px system-ui,sans-serif' : '700 10px system-ui,sans-serif';
+    ctx.lineJoin = 'round';
+    ctx.textBaseline = 'alphabetic';
     const label = `${m.name} Lv.${m.level}`;
-    ctx.fillStyle = 'rgba(0,0,0,.86)';
-    ctx.fillText(label, sx + 1, hy - 6);
-    ctx.fillStyle = eliteDef ? eliteDef.glowColor : '#e2e8f0';
-    ctx.fillText(label, sx, hy - 7);
+    ctx.lineWidth = 2.8;
+    ctx.strokeStyle = 'rgba(2,6,23,0.92)';
+    ctx.strokeText(label, sx, hy - 4);
+    ctx.fillStyle = eliteDef ? eliteDef.glowColor : '#f1f5f9';
+    ctx.fillText(label, sx, hy - 4);
+
+    // 血条外框、底槽与血量填充
+    ctx.fillStyle = 'rgba(2,6,23,0.92)';
+    ctx.fillRect(hx - 1.5, hy - 1.5, w + 3, barH + 3);
+    ctx.fillStyle = 'rgba(30,41,59,0.92)';
+    ctx.fillRect(hx, hy, w, barH);
+    const fillW = w * np.hpRatio;
+    ctx.fillStyle = eliteDef ? eliteDef.color : '#ef4444';
+    ctx.fillRect(hx, hy, fillW, barH);
+    if (fillW > 1) {
+      ctx.fillStyle = 'rgba(255,255,255,0.24)';
+      ctx.fillRect(hx, hy, fillW, 2);
+    }
+
+    // 血量数值居中显示于血条内部
+    ctx.font = '700 8.5px system-ui,sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = 'rgba(2,6,23,0.95)';
+    ctx.strokeText(np.hpText, sx, hy + barH / 2 + 0.5);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(np.hpText, sx, hy + barH / 2 + 0.5);
+    ctx.restore();
   }
 }
 
-function drawBoss(
+export function drawBossCutout(
   ctx: CanvasRenderingContext2D,
   b: BossEntity,
-  cx: number,
-  cy: number,
-  player: PlayerEntity,
-  gameTime: number
+  facingAng: number,
+  gameTime: number,
+  options?: { includeScale?: boolean }
 ): void {
-  const sx = b.x - cx;
-  const sy = b.y - cy;
   const flash = b.hitFlash > 0;
   const ink = '#0f172a';
   const id = (b.fixedBossId || b.bossArchetype || b.name).toLowerCase();
@@ -4175,7 +5127,6 @@ function drawBoss(
   const isTreant = id.includes('forest') || id.includes('treant') || id.includes('grove') || id.includes('树');
   const isSiren = id.includes('lake') || id.includes('siren') || id.includes('aqua') || id.includes('海妖') || id.includes('毒');
   const isDemon = id.includes('demon') || id.includes('flame') || id.includes('lava') || id.includes('dragon') || id.includes('炎');
-  const isLord = !isVoid && !isTreant && !isSiren && !isDemon;
 
   const coreColor = isVoid
     ? '#c084fc'
@@ -4221,110 +5172,20 @@ function drawBoss(
     ? '#bae6fd'
     : '#fde047';
 
-  // Active Skill Telegraph on ground (Rotating Runic Circle + Multi-Point Meteor + Cross Slash)
-  if (b.telegraph) {
-    const tf = b.telegraph;
-    const prog = 1 - clamp(tf.timer / Math.max(0.01, tf.maxTimer), 0, 1);
-    const tc = tf.color || coreColor;
-    const targets =
-      tf.subTargets && tf.subTargets.length > 0
-        ? tf.subTargets
-        : [{ x: tf.x, y: tf.y, r: tf.r }];
-
-    ctx.save();
-    for (const st of targets) {
-      const tx = st.x - cx;
-      const ty = st.y - cy;
-      const tr = st.r ?? tf.r;
-
-      ctx.fillStyle = tc;
-      ctx.globalAlpha = 0.12 + prog * 0.24;
-      ctx.beginPath();
-      ctx.arc(tx, ty, tr, 0, TAU);
-      ctx.fill();
-
-      ctx.globalAlpha = 0.9;
-      ctx.strokeStyle = tc;
-      ctx.lineWidth = 2.6;
-      ctx.beginPath();
-      ctx.arc(tx, ty, tr, 0, TAU);
-      ctx.stroke();
-
-      ctx.save();
-      ctx.translate(tx, ty);
-      ctx.rotate(gameTime * 1.9);
-      ctx.setLineDash([12, 8]);
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.arc(0, 0, tr * 0.86, 0, TAU);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-
-      ctx.globalAlpha = 0.92;
-      ctx.lineWidth = 2.0;
-      ctx.beginPath();
-      ctx.arc(tx, ty, tr * prog, 0, TAU);
-      ctx.stroke();
-    }
-
-    if (tf.kind === 'dash_strike' || tf.kind === 'blink_execute') {
-      const tx = tf.x - cx;
-      const ty = tf.y - cy;
-      ctx.strokeStyle = tf.kind === 'blink_execute' ? '#f43f5e' : '#fde047';
-      ctx.lineWidth = 2.5;
-      ctx.setLineDash([8, 6]);
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(tx, ty);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    } else if (tf.kind === 'cross_slash') {
-      const baseA = tf.ang ?? 0;
-      const arms = b.rage >= 0.5 ? 8 : 4;
-      ctx.strokeStyle = tc;
-      ctx.globalAlpha = 0.6 + prog * 0.35;
-      ctx.lineWidth = 3.2;
-      for (let k = 0; k < arms; k++) {
-        const wa = baseA + (TAU * k) / arms;
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.lineTo(sx + Math.cos(wa) * tf.r, sy + Math.sin(wa) * tf.r);
-        ctx.stroke();
-      }
-    }
-    ctx.restore();
-  }
-
   const sc = clamp(b.r / 22, 1.38, 1.88);
   const bob = Math.sin(b.phase) * 2.2;
-  const la = b.facingAng ?? Math.atan2(player.y - b.y, player.x - b.x);
+  const la = b.facingAng ?? facingAng;
   const atkProg =
     b.attackAnim && b.attackAnim > 0
       ? 1 - b.attackAnim / Math.max(0.01, b.attackAnimTotal ?? 0.45)
       : 0;
   const windup = b.state === 'telegraph' || b.state === 'slam' ? -0.45 : 0;
   const enraged = b.rage >= 0.5;
-
-  // Ground Runic Sovereign Circle + Shadow
-  ctx.save();
-  ctx.strokeStyle = enraged ? 'rgba(244,63,94,0.68)' : `${coreColor}77`;
-  ctx.lineWidth = enraged ? 2.2 : 1.6;
-  ctx.beginPath();
-  ctx.ellipse(sx, sy + 18 * sc, 25 * sc, 9.5 * sc, 0, 0, TAU);
-  ctx.stroke();
-  ctx.fillStyle = 'rgba(0,0,0,0.52)';
-  ctx.beginPath();
-  ctx.ellipse(sx, sy + 18 * sc, 19 * sc, 7.2 * sc, 0, 0, TAU);
-  ctx.fill();
-  ctx.restore();
-
-  // Ambient Sovereign Aura (+ Phase 2 Crimson Surge)
-  drawGlow(ctx, sx, sy - 6 * sc, b.r * (enraged ? 2.65 : 2.25), enraged ? '#f43f5e' : coreColor, enraged ? 0.34 : 0.24);
+  const useScale = options?.includeScale ?? true;
 
   ctx.save();
-  ctx.translate(sx, sy + bob);
-  ctx.scale(sc, sc);
+  ctx.translate(0, bob);
+  if (useScale) ctx.scale(sc, sc);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
@@ -4430,6 +5291,13 @@ function drawBoss(
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
+    ctx.fillStyle = flash ? '#fff' : '#090d16';
+    ctx.fillRect(
+      s < 0 ? s * 6.4 : s * 2.8,
+      14.3 + (s < 0 ? stride : -stride) * 0.35,
+      3.6,
+      1.5
+    );
     ctx.fillStyle = flash ? '#fff' : trimGold;
     ctx.fillRect(s * 3.2 + (s < 0 ? -3.4 : 0), 9.2, 3.4, 1.8);
   }
@@ -4451,6 +5319,16 @@ function drawBoss(
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
+  if (!flash) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.34)';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(-8.8, -10.8);
+    ctx.lineTo(8.8, -10.8);
+    ctx.stroke();
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 1.25;
+  }
 
   // Glowing Runic Sternum Crest & Gold Waist Belt
   ctx.strokeStyle = flash ? '#fff' : trimGold;
@@ -4515,6 +5393,15 @@ function drawBoss(
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
+  if (!flash) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.arc(0, -19.8, 4.6, Math.PI * 1.15, Math.PI * 1.85);
+    ctx.stroke();
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 1.25;
+  }
 
   // Dark inner visor recess for sharp eyes
   ctx.fillStyle = '#090d16';
@@ -4911,16 +5798,168 @@ function drawBoss(
   }
 
   ctx.restore();
+}
 
-  // Overhead Boss Label + Enrage/Shield Indicator
-  const labelY = sy - 38 * sc;
+function drawBoss(
+  ctx: CanvasRenderingContext2D,
+  b: BossEntity,
+  cx: number,
+  cy: number,
+  player: PlayerEntity,
+  gameTime: number
+): void {
+  const sx = b.x - cx;
+  const sy = b.y - cy;
+  const id = (b.fixedBossId || b.bossArchetype || b.name).toLowerCase();
+  const isVoid = id.includes('void') || id.includes('虚空') || id.includes('暗星') || id.includes('魔皇');
+  const isTreant = id.includes('forest') || id.includes('treant') || id.includes('grove') || id.includes('树');
+  const isSiren = id.includes('lake') || id.includes('siren') || id.includes('aqua') || id.includes('海妖') || id.includes('毒');
+  const isDemon = id.includes('demon') || id.includes('flame') || id.includes('lava') || id.includes('dragon') || id.includes('炎');
+
+  const coreColor = isVoid
+    ? '#c084fc'
+    : isTreant
+    ? '#4ade80'
+    : isSiren
+    ? '#38bdf8'
+    : isDemon
+    ? '#fb7185'
+    : '#fbbf24';
+
+  if (b.telegraph) {
+    const tf = b.telegraph;
+    const prog = 1 - clamp(tf.timer / Math.max(0.01, tf.maxTimer), 0, 1);
+    const tc = tf.color || coreColor;
+    const targets =
+      tf.subTargets && tf.subTargets.length > 0
+        ? tf.subTargets
+        : [{ x: tf.x, y: tf.y, r: tf.r }];
+
+    ctx.save();
+    for (const st of targets) {
+      const tx = st.x - cx;
+      const ty = st.y - cy;
+      const tr = st.r ?? tf.r;
+
+      ctx.fillStyle = tc;
+      ctx.globalAlpha = 0.12 + prog * 0.24;
+      ctx.beginPath();
+      ctx.arc(tx, ty, tr, 0, TAU);
+      ctx.fill();
+
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = tc;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(tx, ty, tr, 0, TAU);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(tx, ty);
+      ctx.rotate(gameTime * 1.9);
+      ctx.setLineDash([12, 8]);
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, tr * 0.86, 0, TAU);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(tx, ty, tr * prog, 0, TAU);
+      ctx.stroke();
+    }
+
+    if (tf.kind === 'dash_strike' || tf.kind === 'blink_execute') {
+      const tx = tf.x - cx;
+      const ty = tf.y - cy;
+      ctx.strokeStyle = tf.kind === 'blink_execute' ? '#f43f5e' : '#fde047';
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else if (tf.kind === 'cross_slash') {
+      const baseA = tf.ang ?? 0;
+      const arms = b.rage >= 0.5 ? 8 : 4;
+      ctx.strokeStyle = tc;
+      ctx.globalAlpha = 0.6 + prog * 0.35;
+      ctx.lineWidth = 3.2;
+      for (let k = 0; k < arms; k++) {
+        const wa = baseA + (TAU * k) / arms;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + Math.cos(wa) * tf.r, sy + Math.sin(wa) * tf.r);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  const sc = clamp(b.r / 22, 1.38, 1.88);
+  const la = b.facingAng ?? Math.atan2(player.y - b.y, player.x - b.x);
+  const enraged = b.rage >= 0.5;
+
+  ctx.save();
+  ctx.strokeStyle = enraged ? 'rgba(244,63,94,0.68)' : `${coreColor}77`;
+  ctx.lineWidth = enraged ? 2.2 : 1.6;
+  ctx.beginPath();
+  ctx.ellipse(sx, sy + 18 * sc, 25 * sc, 9.5 * sc, 0, 0, TAU);
+  ctx.stroke();
+  ctx.restore();
+
+  drawGlow(ctx, sx, sy - 6 * sc, b.r * (enraged ? 2.65 : 2.25), enraged ? '#f43f5e' : coreColor, enraged ? 0.34 : 0.24);
+
+  ctx.save();
+  ctx.translate(sx, sy);
+  drawBossCutout(ctx, b, la, gameTime);
+  ctx.restore();
+
+  // Overhead Boss Label + Overhead HP Bar & Numeric HP
+  ctx.save();
+  const safeMaxBossHp = Math.max(1, Math.round(b.maxHp || 1));
+  const safeBossHp = clamp(Math.ceil(b.hp || 0), 0, safeMaxBossHp);
+  const bossHpText = `${formatHpCompact(safeBossHp)}/${formatHpCompact(safeMaxBossHp)}`;
+  ctx.font = '700 9.5px system-ui,sans-serif';
+  const barW = Math.max(84, ctx.measureText(bossHpText).width + 18);
+  const barH = 10;
+  const barX = sx - barW / 2;
+  const barY = sy - 40 * sc;
+  const labelY = barY - 5;
+
   ctx.font = '900 13px system-ui,sans-serif';
   ctx.textAlign = 'center';
+  ctx.lineJoin = 'round';
   const bLabel = `${b.name} Lv.${b.level}${enraged ? ' 🔥' : ''}${b.shieldHp > 0 ? ' 🛡' : ''}`;
-  ctx.fillStyle = 'rgba(0,0,0,.86)';
-  ctx.fillText(bLabel, sx + 1, labelY + 1);
+  ctx.lineWidth = 3.2;
+  ctx.strokeStyle = 'rgba(2,6,23,0.92)';
+  ctx.strokeText(bLabel, sx, labelY);
   ctx.fillStyle = b.shieldHp > 0 ? '#7dd3fc' : enraged ? '#fb7185' : '#fde68a';
   ctx.fillText(bLabel, sx, labelY);
+
+  ctx.fillStyle = 'rgba(2,6,23,0.92)';
+  ctx.fillRect(barX - 1.5, barY - 1.5, barW + 3, barH + 3);
+  ctx.fillStyle = 'rgba(30,41,59,0.9)';
+  ctx.fillRect(barX, barY, barW, barH);
+  const bossFillW = barW * clamp(safeBossHp / safeMaxBossHp, 0, 1);
+  ctx.fillStyle = enraged ? '#f43f5e' : '#ef4444';
+  ctx.fillRect(barX, barY, bossFillW, barH);
+  if (bossFillW > 1) {
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.fillRect(barX, barY, bossFillW, 2.5);
+  }
+  ctx.font = '700 9px system-ui,sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = 'rgba(2,6,23,0.95)';
+  ctx.strokeText(bossHpText, sx, barY + barH / 2 + 0.5);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(bossHpText, sx, barY + barH / 2 + 0.5);
+  ctx.restore();
 }
 
 const MINI_PAD = 32;

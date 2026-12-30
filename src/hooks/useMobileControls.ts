@@ -80,7 +80,6 @@ export function useMobileControls(): MobileControlsState {
   };
 
   const isCompactViewport = metrics.viewportW <= 1024 || metrics.viewportH <= 640;
-  const isSmallTouchViewport = metrics.viewportW < 768 || metrics.viewportH < 520;
   const isPortrait =
     metrics.viewportH > metrics.viewportW && metrics.viewportW <= 900;
 
@@ -89,7 +88,7 @@ export function useMobileControls(): MobileControlsState {
       ? true
       : touchMode === 'off'
       ? false
-      : metrics.isTouchDevice || isSmallTouchViewport;
+      : metrics.isTouchDevice;
 
   return {
     isTouchDevice: metrics.isTouchDevice,

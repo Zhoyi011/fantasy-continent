@@ -113,9 +113,9 @@ export function InventoryModal({
         </div>
 
         {/* Content Split */}
-        <div className="mt-2.5 sm:mt-4 grid grid-cols-1 sm:grid-cols-12 gap-3 sm:gap-5 flex-1 min-h-0 max-sm:overflow-y-auto max-sm:game-scroll sm:overflow-hidden">
+        <div className="mt-2.5 sm:mt-4 grid grid-cols-1 sm:grid-cols-12 gap-3 sm:gap-5 flex-1 min-h-0 modal-split-grid">
           {/* Left: Equipped Slots & Character Attributes */}
-          <div className="sm:col-span-5 flex flex-col gap-2.5 sm:min-h-0 sm:overflow-y-auto sm:game-scroll sm:pr-1 pb-1">
+          <div className="sm:col-span-5 flex flex-col gap-2.5 modal-split-scroll sm:pr-1 pb-1">
             <div className="flex items-center justify-between text-xs font-semibold text-slate-400 tracking-wide shrink-0">
               <span>当前穿戴装备</span>
               <span className="sm:hidden text-amber-400 font-bold tabular-nums">🪙 {hud.gold}</span>
@@ -227,7 +227,7 @@ export function InventoryModal({
           </div>
 
           {/* Right: Segmented Gear Backpack, Skill Books & 20 Crafting Materials */}
-          <div className="sm:col-span-7 flex flex-col min-h-0 sm:overflow-hidden">
+          <div className="sm:col-span-7 flex flex-col min-h-0 modal-split-pane">
             <div className="flex items-center justify-between gap-2 mb-2 shrink-0 flex-wrap">
               <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800 flex-wrap">
                 <button
@@ -310,7 +310,7 @@ export function InventoryModal({
               </div>
             )}
 
-            <div className="flex-1 min-h-0 sm:overflow-y-auto sm:game-scroll pr-1 pb-5">
+            <div className="flex-1 min-h-0 modal-split-scroll pr-1 pb-5">
               {rightTab === 'gear' ? (
                 hud.inventory.length === 0 ? (
                   <div className="h-40 sm:h-48 rounded-xl border border-dashed border-slate-700/80 flex flex-col items-center justify-center text-center px-4 text-xs text-slate-400">

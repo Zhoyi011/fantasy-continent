@@ -11,6 +11,7 @@ import {
   canLearnSkillBook,
   canSpawnMobAtPosition,
   canUnlockHiddenClass,
+  claimDailyCheckInForAccount,
   CLASS_DEFS,
   computeAutoAimAngle,
   computeComboImpactFeedback,
@@ -21,8 +22,11 @@ import {
   createCraftedItem,
   createDefaultAccountData,
   createFogBitmap,
+  DAY_CYCLE_DURATION,
   DEATH_LEVEL_PENALTY,
   decodeFogBitmap,
+  DEFAULT_KEYBINDINGS,
+  DROP_MAGNET_DELAY,
   ELITE_AFFIX_DEFS,
   encodeFogBitmap,
   evaluateAchievements,
@@ -32,6 +36,8 @@ import {
   generateSkillBookItem,
   getBreakthroughCap,
   getCanvasTapInteractConfig,
+  getDailyCheckInStatus,
+  getDropVisualProfile,
   getDungeonFloorDef,
   getDungeonPartyDifficultyMultiplier,
   getEffectiveBasicCooldown,
@@ -57,6 +63,7 @@ import {
   MAX_SKILL_LV,
   MIN_MOB_SPAWN_SPACING,
   MOB_CHUNK_TILES,
+  normalizeEventKeyToken,
   pickEliteAffix,
   RARITY_META,
   resolvePartyLootRecipient,
@@ -64,17 +71,30 @@ import {
   RESTRICTION_LABEL,
   revealFogCircle,
   rollDamage,
+  sanitizeGameSettings,
   sellJunkGear,
   SHOP_ITEMS,
   shouldApplyDeathLevelPenalty,
   SLOT_LABEL,
+  stepDropBouncePhysics,
   splitPartyExp,
   SUBTYPE_LABEL,
   TALENT_DEFS,
   upgradeGearBatch,
   upgradeGearItem,
+  WEATHER_DEFS,
   WORLD_META,
 } from '../game/rules';
+import {
+  clampFrameDt,
+  computeEffectiveWeatherVisuals,
+  computeSunLightingState,
+  createWeatherSystemState,
+  expDampFactor,
+  FpsWindowTracker,
+  getRenderQualityBudget,
+  stepWeatherSystem,
+} from '../game/graphics';
 import type {
   AccountData,
   ActiveQuestState,
@@ -89,6 +109,7 @@ import type {
   GearSlot,
   HudSnapshot,
   InteractTargetKind,
+  KeybindingAction,
   LogEntry,
   MaterialBag,
   MaterialId,
@@ -106,14 +127,19 @@ import type {
   TalentId,
   TradeOffer,
   WeatherInfo,
+  WeatherKind,
+  WeatherSystemState,
   WorldId,
 } from '../game/types';
+import { saveGraphicsPrefs } from '../services/graphicsPrefs';
 import {
   getMapSyncKey,
   peerRoomClient,
   resolveMapAuthorityId,
+  type EntityDamagePayload,
   type EntityHitPayload,
   type PartyQuestProgressPayload,
+  type PlayerVfxPayload,
   type RoomPlayerPayload,
   type SyncBossPayload,
   type SyncMobPayload,
@@ -134,9 +160,18 @@ import {
   type PlayerEntity,
   type ProjectileEntity,
   type RemotePlayerEntity,
+  type VfxLightFlash,
   type WarningEntity,
 } from './entities';
 import { drawMinimap, renderWorld } from './renderer';
+import { ThreeStage } from './hd2d/ThreeStage';
+import { renderHd2dOverlay2d } from './hd2d/ThreeOverlay2d';
+import {
+  normalizeAngle,
+  shouldPauseWorldSimulation,
+  stepRemotePlayerState,
+  updateRemotePlayerFromPacket,
+} from './remoteInterpolation';
 import { ObjectPool } from './ObjectPool';
 import {
   angDiff,
@@ -190,6 +225,8 @@ export class GameEngine {
   private ctx: CanvasRenderingContext2D;
   private miniCanvas: HTMLCanvasElement | null = null;
   private miniCtx: CanvasRenderingContext2D | null = null;
+  private threeMountEl: HTMLElement | null = null;
+  private threeStage: ThreeStage | null = null;
   private callbacks: EngineCallbacks;
 
   private vw = 900;
@@ -258,19 +295,33 @@ export class GameEngine {
   private hudTimer = 0;
   private netSyncTimer = 0;
   private entitySyncTimer = 0;
+  private localAttackSeq = 0;
+  private localVfxSeq = 0;
   private worldResetSeq = 0;
   private entityNetSeq = 1;
   private worldEntitySyncSeq = 1;
   private wasMapAuthority = true;
   private lastSyncedWorldSeqByMap = new Map<string, number>();
+  private lastVfxSeqByPlayer = new Map<string, number>();
   private processedKillEventIds = new Set<string>();
+  private processedDamageEventIds = new Set<string>();
+  private damageEventSeq = 1;
   private processedPartyQuestEventIds = new Set<string>();
   private partyQuestEventSeq = 1;
+  private scheduledVfx: Array<{ delay: number; resetSeq: number; fn: () => void }> = [];
 
   private weatherSeedOffset = Math.floor(Math.random() * 10000);
+  private weatherDebugKind: WeatherKind | null = null;
   private weather: WeatherInfo = resolveWeatherForWorldAndTime('world1', 0, this.weatherSeedOffset);
+  private weatherSystem: WeatherSystemState = createWeatherSystemState(this.weather.kind);
   private lightningFlash = 0;
   private thunderTimer = 7;
+
+  private fpsTracker = new FpsWindowTracker(600);
+  private liveFps: number | null = null;
+  private liveFrameMs: number | null = null;
+  private menuFpsHudTimer = 0;
+  private lastRenderDt = FIXED_DT;
 
   private comboCount = 0;
   private comboTimer = 0;
@@ -299,6 +350,7 @@ export class GameEngine {
   private worldMapOpen = false;
   private dungeonOpen = false;
   private socialOpen = false;
+  private checkInOpen = false;
   private tradeModalOpen = false;
   private shopPrices: Record<string, number> = {};
   private armorStock: GearItem[] = [];
@@ -331,6 +383,7 @@ export class GameEngine {
   private floaterPool: ObjectPool<FloaterEntity>;
   private warningPool: ObjectPool<WarningEntity>;
   private afterimagePool: ObjectPool<AfterimageEntity>;
+  private lightFlashes: VfxLightFlash[] = [];
   private dashHitMobs = new Set<MobEntity>();
 
   private onResizeBound: () => void;
@@ -357,6 +410,7 @@ export class GameEngine {
 
   private clearPooledEntities(): void {
     this.worldResetSeq++;
+    this.scheduledVfx.length = 0;
     this.mobPool.releaseAll(this.mobs);
     this.projectilePool.releaseAll(this.projectiles);
     this.dropPool.releaseAll(this.drops);
@@ -364,7 +418,20 @@ export class GameEngine {
     this.floaterPool.releaseAll(this.floaters);
     this.warningPool.releaseAll(this.warnings);
     this.afterimagePool.releaseAll(this.afterimages);
+    this.lightFlashes.length = 0;
     this.forceFullRedraw = true;
+  }
+
+  private scheduleVfx(delaySec: number, fn: () => void): void {
+    if (delaySec <= 0) {
+      fn();
+      return;
+    }
+    this.scheduledVfx.push({
+      delay: delaySec,
+      resetSeq: this.worldResetSeq,
+      fn,
+    });
   }
 
   private releaseMobAt(idx: number): void {
@@ -555,12 +622,14 @@ export class GameEngine {
     color: string,
     opts?: {
       explosive?: boolean;
+      explodeRadius?: number;
       freezeSec?: number;
       lifestealRatio?: number;
       stunSec?: number;
       pierce?: number;
       shape?: 'orb' | 'trident' | 'crescent';
       isFire?: boolean;
+      visualOnly?: boolean;
     }
   ): ProjectileEntity {
     const pr = this.projectilePool.acquire();
@@ -574,12 +643,14 @@ export class GameEngine {
     pr.team = team;
     pr.color = color;
     pr.explosive = opts?.explosive ?? false;
+    pr.explodeRadius = opts?.explodeRadius ?? 0;
     pr.freezeSec = opts?.freezeSec ?? 0;
     pr.lifestealRatio = opts?.lifestealRatio ?? 0;
     pr.stunSec = opts?.stunSec ?? 0;
     pr.pierce = opts?.pierce ?? 0;
     pr.shape = opts?.shape ?? 'orb';
     pr.isFire = opts?.isFire ?? false;
+    pr.visualOnly = opts?.visualOnly ?? false;
     pr.trailCursor = 0;
     pr.hitSet?.clear();
     for (let k = 0; k < pr.trail.length; k++) {
@@ -605,6 +676,11 @@ export class GameEngine {
         if (existing.kind === 'gold' && Math.hypot(existing.x - x, existing.y - y) < 42) {
           existing.amount += amount;
           existing.life = Math.max(existing.life, life);
+          existing.vz = Math.max(existing.vz ?? 0, 95);
+          existing.settled = false;
+          existing.bounceCount = Math.min(existing.bounceCount ?? 0, 2);
+          existing.spawnAge = Math.min(existing.spawnAge ?? 0, 0.12);
+          this.burst(existing.x, existing.y - (existing.z ?? 0), '#fbbf24', 4, 85);
           return existing;
         }
       }
@@ -620,9 +696,25 @@ export class GameEngine {
       }
       this.releaseDropAt(evictIdx);
     }
+    const rarity =
+      gearItem?.rarity ??
+      skillBook?.rarity ??
+      (materialId ? MATERIAL_MAP[materialId]?.rarity : undefined);
+    const prof = getDropVisualProfile(kind, rarity);
+    const scatterAng = Math.random() * TAU;
+    const scatterSpd = rand(prof.scatterMin, prof.scatterMax);
+
     const d = this.dropPool.acquire();
     d.x = x;
     d.y = y;
+    d.vx = Math.cos(scatterAng) * scatterSpd;
+    d.vy = Math.sin(scatterAng) * scatterSpd;
+    d.z = 5;
+    d.vz = rand(prof.initialVzMin, prof.initialVzMax);
+    d.settled = false;
+    d.bounceCount = 0;
+    d.spawnAge = 0;
+    d.landPulse = 0;
     d.kind = kind;
     d.amount = amount;
     d.gearItem = gearItem;
@@ -631,6 +723,14 @@ export class GameEngine {
     d.life = life;
     d.bob = Math.random() * TAU;
     this.drops.push(d);
+
+    // 掉落瞬间光效：扩散光环 + 闪耀微粒 + 高阶战利品符文/晶屑喷发
+    this.ring(x, y, prof.color, 3, prof.ringRadius, prof.hasLightBeam ? 0.48 : 0.32);
+    this.burst(x, y - 6, prof.color, prof.burstCount, prof.hasLightBeam ? 150 : 105);
+    if (prof.hasOrbitSparkles) {
+      this.spawnShardBurst(x, y - 8, prof.color, 6, 170);
+      this.spawnRuneRing(x, y, prof.color, 6, prof.ringRadius + 10, 0.55, 0, 3.2);
+    }
     return d;
   }
 
@@ -681,7 +781,7 @@ export class GameEngine {
 
   constructor(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
     this.canvas = canvas;
-    const context = canvas.getContext('2d', { alpha: false });
+    const context = canvas.getContext('2d', { alpha: true });
     if (!context) throw new Error('Canvas 2D context unavailable');
     this.ctx = context;
     this.callbacks = callbacks;
@@ -757,6 +857,7 @@ export class GameEngine {
           team: 'player',
           color: '#fff',
           explosive: false,
+          explodeRadius: 0,
           freezeSec: 0,
           lifestealRatio: 0,
           stunSec: 0,
@@ -764,6 +865,7 @@ export class GameEngine {
           hitSet: new Set<object>(),
           shape: 'orb',
           isFire: false,
+          visualOnly: false,
           trail,
           trailCursor: 0,
         };
@@ -771,12 +873,14 @@ export class GameEngine {
       (pr) => {
         pr.life = 0;
         pr.explosive = false;
+        pr.explodeRadius = 0;
         pr.freezeSec = 0;
         pr.lifestealRatio = 0;
         pr.stunSec = 0;
         pr.pierce = 0;
         pr.shape = 'orb';
         pr.isFire = false;
+        pr.visualOnly = false;
         pr.trailCursor = 0;
         pr.hitSet?.clear();
         for (let i = 0; i < pr.trail.length; i++) {
@@ -791,12 +895,28 @@ export class GameEngine {
       () => ({
         x: 0,
         y: 0,
+        vx: 0,
+        vy: 0,
+        z: 0,
+        vz: 0,
+        settled: false,
+        bounceCount: 0,
+        spawnAge: 0,
+        landPulse: 0,
         kind: 'gold',
         amount: 0,
         life: 0,
         bob: 0,
       }),
       (d) => {
+        d.vx = 0;
+        d.vy = 0;
+        d.z = 0;
+        d.vz = 0;
+        d.settled = false;
+        d.bounceCount = 0;
+        d.spawnAge = 0;
+        d.landPulse = 0;
         d.life = 0;
         d.amount = 0;
         d.gearItem = undefined;
@@ -833,10 +953,12 @@ export class GameEngine {
         pt.life = 0;
         pt.vx = 0;
         pt.vy = 0;
+        pt.r = 2;
         pt.ang = 0;
         pt.arc = 1.8;
         pt.spin = 0;
         pt.width = 10;
+        pt.drag = 3.2;
       },
       96,
       360
@@ -935,8 +1057,20 @@ export class GameEngine {
       }
     };
     this.onVisibilityChangeBound = () => {
-      if (document.visibilityState === 'hidden' && this.started) {
-        this.saveCurrentSlot(true, false);
+      if (document.visibilityState === 'hidden') {
+        if (this.started) {
+          this.saveCurrentSlot(true, false);
+        }
+        if (this.rafId !== 0) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = 0;
+        }
+        sfx.setSuspended(true);
+      } else {
+        this.lastTs = performance.now();
+        this.accumulator = 0;
+        this.needsPausedRender = true;
+        this.wakeLoop();
       }
     };
     this.onPreventGestureBound = (e) => e.preventDefault();
@@ -1002,6 +1136,8 @@ export class GameEngine {
       this.friends = [];
       this.party = null;
       this.remotePlayers = [];
+      this.lastVfxSeqByPlayer.clear();
+      this.processedDamageEventIds.clear();
     }
     this.emitHud();
   }
@@ -1021,6 +1157,7 @@ export class GameEngine {
       existingByUid.set(this.remotePlayers[i].uid, this.remotePlayers[i]);
     }
 
+    const nowMs = Date.now();
     const nextList: RemotePlayerEntity[] = [];
     for (let i = 0; i < members.length; i++) {
       const m = members[i];
@@ -1043,24 +1180,31 @@ export class GameEngine {
         : false;
 
       if (prev && distJump <= 420) {
-        prev.name = m.name;
-        prev.classId = m.classType;
-        prev.level = m.level ?? prev.level;
-        prev.worldId = m.worldId;
-        prev.targetX = m.x;
-        prev.targetY = m.y;
-        prev.targetFacingAng = m.facingAng;
-        prev.hp = m.hp;
-        prev.maxHp = m.maxHp;
-        prev.hpRatio = hpRatio;
-        prev.isAttacking = m.isAttacking;
-        prev.inParty = inParty;
-        if (m.isAttacking && prev.swing <= 0) {
-          prev.swingTotal = 0.24;
-          prev.swing = 0.24;
-        }
+        updateRemotePlayerFromPacket(
+          prev,
+          {
+            x: m.x,
+            y: m.y,
+            facingAng: m.facingAng,
+            hp: m.hp,
+            maxHp: m.maxHp,
+            shieldHp: m.shieldHp,
+            isAttacking: m.isAttacking,
+            attackSeq: m.attackSeq,
+            comboStep: m.comboStep,
+            swingDir: m.swingDir,
+            inParty,
+            name: m.name,
+            classId: m.classType,
+            level: m.level ?? prev.level,
+            worldId: m.worldId,
+          },
+          nowMs
+        );
         nextList.push(prev);
       } else {
+        const cleanAng = normalizeAngle(m.facingAng);
+        const nextShield = Math.max(0, m.shieldHp ?? 0);
         nextList.push({
           uid: m.id,
           name: m.name,
@@ -1071,16 +1215,31 @@ export class GameEngine {
           y: m.y,
           targetX: m.x,
           targetY: m.y,
-          facingAng: m.facingAng,
-          targetFacingAng: m.facingAng,
+          targetVelX: 0,
+          targetVelY: 0,
+          lastNetAt: nowMs,
+          moveGraceTimer: 0,
+          facingAng: cleanAng,
+          targetFacingAng: cleanAng,
           hp: m.hp,
           maxHp: m.maxHp,
           hpRatio,
+          shieldHp: nextShield,
+          shieldTimer: nextShield > 0 ? 1.5 : 0,
           isAttacking: m.isAttacking,
+          lastAttackSeq: m.attackSeq ?? prev?.lastAttackSeq,
+          wasAttacking: m.isAttacking,
+          comboStep: m.comboStep ?? 0,
+          swingDir: m.swingDir ?? 1,
+          swingKind: 'basic',
           moving: false,
           walkPhase: prev?.walkPhase ?? 0,
           swing: m.isAttacking ? 0.24 : 0,
           swingTotal: 0.24,
+          cloak: m.isAttacking ? 1 : 0,
+          dashTime: 0,
+          hurtFlash: 0,
+          invuln: 0,
           inParty,
           isFriend: false,
         });
@@ -1088,6 +1247,14 @@ export class GameEngine {
     }
 
     this.remotePlayers = nextList;
+    if (this.lastVfxSeqByPlayer.size > 0) {
+      const activeIds = new Set(nextList.map((r) => r.uid));
+      for (const uid of Array.from(this.lastVfxSeqByPlayer.keys())) {
+        if (!activeIds.has(uid)) {
+          this.lastVfxSeqByPlayer.delete(uid);
+        }
+      }
+    }
     if (this.started && this.playMode === 'online') {
       const nowAuthority = this.isMapEntityAuthority();
       if (!this.wasMapAuthority && nowAuthority) {
@@ -1149,10 +1316,14 @@ export class GameEngine {
       level: this.player.level,
       x: Math.round(this.player.x * 10) / 10,
       y: Math.round(this.player.y * 10) / 10,
-      facingAng: Math.round(this.player.facingAng * 100) / 100,
+      facingAng: Math.round(this.player.facingAng * 1000) / 1000,
       hp: Math.round(this.player.hp),
       maxHp: Math.round(this.player.maxHp),
-      isAttacking: this.player.swing > 0 || this.mouse.down || this.virtualAttackHold,
+      shieldHp: Math.round(this.player.shieldHp),
+      isAttacking: this.player.swing > 0,
+      attackSeq: this.localAttackSeq,
+      comboStep: this.player.comboStep ?? 0,
+      swingDir: this.player.swingDir ?? 1,
     };
   }
 
@@ -1182,14 +1353,64 @@ export class GameEngine {
 
   public setTradeModalOpen(open: boolean): void {
     this.tradeModalOpen = open;
+    if (open) {
+      this.clearLocalInputs();
+    }
     this.needsPausedRender = true;
     this.emitHud();
   }
 
+  public setThreeMount(mountEl: HTMLElement | null): void {
+    if (this.threeMountEl === mountEl && this.threeStage?.isReady()) return;
+    this.threeStage?.dispose();
+    this.threeStage = null;
+    this.threeMountEl = mountEl;
+    if (mountEl) {
+      this.threeStage = ThreeStage.create(
+        mountEl,
+        this.vw,
+        this.vh,
+        this.dpr,
+        this.account.settings?.graphicsPreset ?? 'high_mid'
+      );
+      if (typeof window !== 'undefined') {
+        (window as unknown as Record<string, unknown>).__FANTASY_DIAG__ = () => ({
+          state: document.body.dataset.state,
+          worldId: this.worldId,
+          fps: this.liveFps,
+          frameMs: this.liveFrameMs,
+          three: this.threeStage?.getDiagnostics() ?? null,
+        });
+      }
+    }
+    this.needsPausedRender = true;
+    this.forceFullRedraw = true;
+    this.wakeLoop();
+  }
+
+  private screenToWorldPx(sx: number, sy: number): { wx: number; wy: number } {
+    if (this.threeStage?.isReady()) {
+      return this.threeStage.screenToWorldPx(sx, sy);
+    }
+    return { wx: sx + this.cam.x, wy: sy + this.cam.y };
+  }
+
   public setAccount(nextAccount: AccountData): void {
-    this.account = nextAccount;
-    sfx.setSettings(nextAccount.settings);
+    const cleanSettings = sanitizeGameSettings(nextAccount.settings);
+    this.account = {
+      ...nextAccount,
+      settings: cleanSettings,
+    };
+    if (!cleanSettings.showFps) {
+      this.fpsTracker.reset();
+      this.liveFps = null;
+      this.liveFrameMs = null;
+    }
+    sfx.setSettings(cleanSettings);
     this.recalculateStats();
+    this.threeStage?.resize(this.vw, this.vh, this.dpr, cleanSettings.graphicsPreset);
+    this.needsPausedRender = true;
+    this.forceFullRedraw = true;
     this.emitHud();
   }
 
@@ -1198,11 +1419,21 @@ export class GameEngine {
   }
 
   public updateSettings(next: GameSettings): void {
+    const clean = sanitizeGameSettings(next);
     this.account = {
       ...this.account,
-      settings: { ...next },
+      settings: clean,
     };
-    sfx.setSettings(next);
+    saveGraphicsPrefs(clean);
+    if (!clean.showFps) {
+      this.fpsTracker.reset();
+      this.liveFps = null;
+      this.liveFrameMs = null;
+    }
+    sfx.setSettings(clean);
+    this.threeStage?.resize(this.vw, this.vh, this.dpr, clean.graphicsPreset);
+    this.needsPausedRender = true;
+    this.forceFullRedraw = true;
     this.callbacks.onAccountChange(this.account, true);
     this.emitHud();
   }
@@ -1251,6 +1482,20 @@ export class GameEngine {
     this.emitHud();
   }
 
+  public setCycleProgress(cycleProgress: number): void {
+    if (!Number.isFinite(cycleProgress)) return;
+    const p = ((cycleProgress % 1) + 1) % 1;
+    const norm = ((p - 0.22) % 1 + 1) % 1;
+    this.gameTime = norm * DAY_CYCLE_DURATION;
+    this.emitHud();
+  }
+
+  public setWeatherOverride(kind: WeatherKind | null): void {
+    this.weatherDebugKind = kind && kind in WEATHER_DEFS ? kind : null;
+    this.syncWeatherForWorldAndTime(false, true);
+    this.emitHud();
+  }
+
   public mount(initialAccount: AccountData, autoStartClass?: ClassId): void {
     this.account = initialAccount;
     sfx.setSettings(initialAccount.settings);
@@ -1274,18 +1519,34 @@ export class GameEngine {
     const loop = (now: number) => {
       this.rafId = 0;
       if (this.destroyed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       this.inLoop = true;
       let shouldContinueLoop = true;
 
       try {
-        let frameDt = (now - this.lastTs) / 1000;
+        const frameDt = clampFrameDt((now - this.lastTs) / 1000, 0.05);
         this.lastTs = now;
-        if (frameDt > 0.05) frameDt = 0.05;
-        if (frameDt < 0) frameDt = 0;
+        this.lastRenderDt = frameDt;
+        const showFps = Boolean(this.account.settings?.showFps);
+
+        if (!showFps && (this.liveFps !== null || this.liveFrameMs !== null)) {
+          this.fpsTracker.reset();
+          this.liveFps = null;
+          this.liveFrameMs = null;
+        }
 
         if (!this.started) {
           sfx.setSuspended(this.menuModalPaused);
           if (!this.menuModalPaused) {
+            if (showFps) {
+              const sample = this.fpsTracker.recordFrame(now);
+              if (sample) {
+                this.liveFps = sample.fps;
+                this.liveFrameMs = sample.frameMs;
+              }
+            }
             this.accumulator += frameDt;
             let steps = 0;
             while (this.accumulator >= FIXED_DT && steps < MAX_SUBSTEPS) {
@@ -1296,37 +1557,38 @@ export class GameEngine {
             if (steps >= MAX_SUBSTEPS && this.accumulator > FIXED_DT) {
               this.accumulator = 0;
             }
-            this.render();
+            this.render(frameDt);
+            if (showFps) {
+              this.menuFpsHudTimer -= frameDt;
+              if (this.menuFpsHudTimer <= 0) {
+                this.menuFpsHudTimer = 0.25;
+                this.emitHud();
+              }
+            }
             this.needsPausedRender = true;
           } else if (this.needsPausedRender) {
             this.accumulator = 0;
             this.forceFullRedraw = true;
-            this.render();
+            this.render(0);
             this.needsPausedRender = false;
             shouldContinueLoop = false;
           } else {
             shouldContinueLoop = false;
           }
         } else {
-          const modalPaused =
-            this.paused ||
-            this.shopOpen ||
-            this.questOpen ||
-            this.inventoryOpen ||
-            this.talentOpen ||
-            this.bestiaryOpen ||
-            this.awakeningOpen ||
-            this.armorerOpen ||
-            this.blacksmithOpen ||
-            this.upgraderOpen ||
-            this.worldMapOpen ||
-            this.dungeonOpen ||
-            this.socialOpen ||
-            this.tradeModalOpen;
+          const anyUiOpen = this.paused || this.isAnySubModalOpen();
+          const worldPaused = shouldPauseWorldSimulation(this.playMode, anyUiOpen);
 
-          sfx.setSuspended(modalPaused);
+          sfx.setSuspended(worldPaused);
 
-          if (!modalPaused) {
+          if (!worldPaused) {
+            if (showFps) {
+              const sample = this.fpsTracker.recordFrame(now);
+              if (sample) {
+                this.liveFps = sample.fps;
+                this.liveFrameMs = sample.frameMs;
+              }
+            }
             this.accumulator += frameDt;
             let steps = 0;
             while (this.accumulator >= FIXED_DT && steps < MAX_SUBSTEPS) {
@@ -1346,20 +1608,33 @@ export class GameEngine {
 
             this.hudTimer -= frameDt;
             if (this.hudTimer <= 0) {
-              this.hudTimer = 0.18;
+              const activeState =
+                this.player.moving ||
+                this.player.swing > 0 ||
+                this.player.dashTime > 0 ||
+                this.player.hurtFlash > 0 ||
+                this.projectiles.length > 0 ||
+                this.warnings.length > 0 ||
+                this.floaters.length > 0 ||
+                Boolean(this.boss) ||
+                showFps;
+              this.hudTimer = activeState ? 0.2 : 0.55;
               this.emitHud();
             }
             this.needsPausedRender = true;
           } else {
             this.accumulator = 0;
+            if (showFps) {
+              this.fpsTracker.reset();
+            }
           }
 
-          if (!modalPaused || this.needsPausedRender) {
-            if (modalPaused) this.forceFullRedraw = true;
-            this.render();
+          if (!worldPaused || this.needsPausedRender) {
+            if (worldPaused) this.forceFullRedraw = true;
+            this.render(worldPaused ? 0 : frameDt);
             if (this.miniCtx) {
               this.miniTimer -= frameDt;
-              if (this.miniTimer <= 0 || modalPaused) {
+              if (this.miniTimer <= 0 || worldPaused) {
                 this.miniTimer = 0.18;
                 drawMinimap(
                   this.miniCtx,
@@ -1373,11 +1648,11 @@ export class GameEngine {
                 );
               }
             }
-            if (modalPaused) {
+            if (worldPaused) {
               this.needsPausedRender = false;
               shouldContinueLoop = false;
             }
-          } else if (modalPaused) {
+          } else if (worldPaused) {
             shouldContinueLoop = false;
           }
         }
@@ -1394,7 +1669,13 @@ export class GameEngine {
   }
 
   private wakeLoop(): void {
-    if (!this.destroyed && !this.inLoop && this.rafId === 0 && this.loopFn) {
+    if (
+      !this.destroyed &&
+      !this.inLoop &&
+      this.rafId === 0 &&
+      this.loopFn &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+    ) {
       this.lastTs = performance.now();
       this.accumulator = 0;
       this.rafId = requestAnimationFrame(this.loopFn);
@@ -1430,6 +1711,12 @@ export class GameEngine {
     sfx.setSuspended(true);
     cancelAnimationFrame(this.rafId);
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.threeStage?.dispose();
+    this.threeStage = null;
+    if (typeof window !== 'undefined') {
+      delete (window as unknown as Record<string, unknown>).__FANTASY_DIAG__;
+    }
+    this.threeMountEl = null;
     this.detachEvents();
   }
 
@@ -1489,6 +1776,12 @@ export class GameEngine {
     this.canvas.style.height = `${this.vh}px`;
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this.ctx.imageSmoothingEnabled = false;
+    this.threeStage?.resize(
+      this.vw,
+      this.vh,
+      this.dpr,
+      this.account.settings?.graphicsPreset ?? 'high_mid'
+    );
     this.needsPausedRender = true;
     this.forceFullRedraw = true;
     this.wakeLoop();
@@ -1539,6 +1832,10 @@ export class GameEngine {
       attackCd: 0,
       swing: 0,
       swingTotal: 0.24,
+      comboStep: 0,
+      comboSwingTimer: 0,
+      swingDir: 1,
+      swingKind: 'basic',
       skillQCd: 0,
       skillECd: 0,
       skillCds: [0, 0, 0, 0],
@@ -1633,7 +1930,7 @@ export class GameEngine {
     this.lastFogTx = -999;
     this.lastFogTy = -999;
     this.lastFogWorldKey = '';
-    this.syncWeatherForWorldAndTime(false);
+    this.syncWeatherForWorldAndTime(false, true);
     this.saveTimer = 5;
     this.cloudSaveAccum = 0;
     this.logs = [];
@@ -1677,9 +1974,10 @@ export class GameEngine {
 
     this.started = true;
     this.paused = false;
+    this.lastVfxSeqByPlayer.clear();
+    this.processedDamageEventIds.clear();
     this.closeAllSubModals();
-    this.keys = {};
-    this.mouse.down = false;
+    this.clearLocalInputs();
     document.body.dataset.state = 'playing';
 
     this.log(
@@ -1783,7 +2081,7 @@ export class GameEngine {
     this.lastFogTx = -999;
     this.lastFogTy = -999;
     this.lastFogWorldKey = '';
-    this.syncWeatherForWorldAndTime(false);
+    this.syncWeatherForWorldAndTime(false, true);
 
     this.recalculateStats();
     this.refreshArmorStock(true);
@@ -1805,9 +2103,10 @@ export class GameEngine {
     this.paused = false;
     this.saveTimer = 5;
     this.cloudSaveAccum = 0;
+    this.lastVfxSeqByPlayer.clear();
+    this.processedDamageEventIds.clear();
     this.closeAllSubModals();
-    this.keys = {};
-    this.mouse.down = false;
+    this.clearLocalInputs();
     document.body.dataset.state = 'playing';
     this.log(`💾 已读取存档槽位 ${slotId.slice(-1)}（${WORLD_META[this.worldId].name}），欢迎回归！`, '#7dd3fc');
     this.emitHud();
@@ -1906,16 +2205,25 @@ export class GameEngine {
     if (this.playMode === 'online') {
       peerRoomClient.leaveRoom();
       this.remotePlayers = [];
+      this.lastVfxSeqByPlayer.clear();
+      this.processedDamageEventIds.clear();
       this.party = null;
     }
     this.started = false;
     this.paused = false;
     this.closeAllSubModals();
     this.boss = null;
-    this.keys = {};
-    this.mouse.down = false;
+    this.clearLocalInputs();
     document.body.dataset.state = 'title';
     this.emitHud();
+  }
+
+  private clearLocalInputs(): void {
+    this.keys = {};
+    this.mouse.down = false;
+    this.joy = { x: 0, y: 0, active: false };
+    this.virtualAttackHold = false;
+    this.canvasTouchId = null;
   }
 
   public setPaused(val: boolean): void {
@@ -1923,11 +2231,7 @@ export class GameEngine {
     this.paused = val;
     if (val) {
       this.closeAllSubModals();
-      this.keys = {};
-      this.mouse.down = false;
-      this.joy = { x: 0, y: 0, active: false };
-      this.virtualAttackHold = false;
-      this.canvasTouchId = null;
+      this.clearLocalInputs();
       document.body.dataset.state = 'paused';
     } else {
       document.body.dataset.state = 'playing';
@@ -1995,8 +2299,7 @@ export class GameEngine {
     this.closeAllSubModals();
     this.inventoryOpen = next;
     if (next) {
-      this.keys = {};
-      this.mouse.down = false;
+      this.clearLocalInputs();
     }
     this.needsPausedRender = true;
     this.emitHud();
@@ -2007,8 +2310,7 @@ export class GameEngine {
     this.closeAllSubModals();
     this.talentOpen = force;
     if (force) {
-      this.keys = {};
-      this.mouse.down = false;
+      this.clearLocalInputs();
     }
     this.needsPausedRender = true;
     this.emitHud();
@@ -2019,8 +2321,7 @@ export class GameEngine {
     this.closeAllSubModals();
     this.bestiaryOpen = force;
     if (force) {
-      this.keys = {};
-      this.mouse.down = false;
+      this.clearLocalInputs();
     }
     this.needsPausedRender = true;
     this.emitHud();
@@ -2032,10 +2333,7 @@ export class GameEngine {
     this.closeAllSubModals();
     this.worldMapOpen = next;
     if (next) {
-      this.keys = {};
-      this.mouse.down = false;
-      this.joy = { x: 0, y: 0, active: false };
-      this.virtualAttackHold = false;
+      this.clearLocalInputs();
     }
     this.needsPausedRender = true;
     this.emitHud();
@@ -2046,10 +2344,7 @@ export class GameEngine {
     this.closeAllSubModals();
     this.dungeonOpen = force;
     if (force) {
-      this.keys = {};
-      this.mouse.down = false;
-      this.joy = { x: 0, y: 0, active: false };
-      this.virtualAttackHold = false;
+      this.clearLocalInputs();
     }
     this.needsPausedRender = true;
     this.emitHud();
@@ -2060,13 +2355,104 @@ export class GameEngine {
     this.closeAllSubModals();
     this.socialOpen = force;
     if (force) {
-      this.keys = {};
-      this.mouse.down = false;
-      this.joy = { x: 0, y: 0, active: false };
-      this.virtualAttackHold = false;
+      this.clearLocalInputs();
     }
     this.needsPausedRender = true;
     this.emitHud();
+  }
+
+  public openCheckInModal(force = true): void {
+    if (!this.started || this.paused) return;
+    if (force && this.playMode !== 'singleplayer') {
+      this.toast('每日签到仅限单机模式使用');
+      return;
+    }
+    this.closeAllSubModals();
+    this.checkInOpen = force;
+    if (force) {
+      this.clearLocalInputs();
+    }
+    this.needsPausedRender = true;
+    this.emitHud();
+  }
+
+  public claimDailyCheckIn(): boolean {
+    if (!this.started || this.playMode !== 'singleplayer') {
+      this.toast('每日签到仅限单机模式使用');
+      return false;
+    }
+    const res = claimDailyCheckInForAccount({
+      account: this.account,
+      playMode: this.playMode,
+      worldId: this.worldId,
+      currentPotions: this.player.potions,
+      potionCap: this.player.potionCap,
+    });
+    if (!res.ok) {
+      this.toast(res.reason);
+      return false;
+    }
+    this.account = res.nextAccount;
+    const worldName = WORLD_META[res.worldId].name;
+    const rw = res.reward;
+
+    if (rw.kind === 'potion') {
+      this.player.potions = Math.min(this.player.potionCap, this.player.potions + rw.amount);
+      sfx.potion();
+      this.floatText(this.player.x, this.player.y - 32, `+${rw.amount} 🧪 签到药水`, '#4ade80', 15);
+    } else if (rw.kind === 'soulstone') {
+      sfx.quest();
+      this.floatText(this.player.x, this.player.y - 32, `+${rw.amount} 💠 灵魂石`, '#38bdf8', 15);
+    } else if (rw.kind === 'material') {
+      const matId = rw.materialId ?? 'silver_ore';
+      const matDef = MATERIAL_MAP[matId];
+      this.materials[matId] = (this.materials[matId] ?? 0) + rw.amount;
+      sfx.coin();
+      this.floatText(
+        this.player.x,
+        this.player.y - 32,
+        `${matDef.icon} +${rw.amount} ${matDef.name}`,
+        RARITY_META[matDef.rarity].color,
+        15
+      );
+    } else if (rw.kind === 'skillbook') {
+      const arch = CLASS_DEFS[this.player.classId].archetype;
+      const book = generateSkillBookItem({
+        archetype: arch === 'novice' ? 'all' : arch,
+        rarity: rw.rarity ?? 'rare',
+      });
+      this.skillBooks.push(book);
+      sfx.quest();
+      this.floatText(this.player.x, this.player.y - 32, `📘 ${book.name}`, '#60a5fa', 15);
+    } else if (rw.kind === 'gear') {
+      const gear = generateGearItem(this.player.level, {
+        minRarity: rw.rarity ?? 'epic',
+        forClassId: this.player.classId,
+      });
+      this.inventory.push(gear);
+      const rm = RARITY_META[gear.rarity];
+      this.recordMetaProgress({
+        _bestRarity: Math.max(this.account.bestiary._bestRarity ?? 1, rm.rank),
+      });
+      sfx.equip();
+      this.floatText(this.player.x, this.player.y - 32, `[${rm.label}] ${gear.name}`, rm.color, 15);
+    } else {
+      this.player.gold += rw.amount;
+      sfx.coin();
+      this.floatText(this.player.x, this.player.y - 32, `+${rw.amount}G 签到奖励`, '#fbbf24', 15);
+    }
+
+    const levelUpExp = expNeeded(this.player.level);
+    this.gainExp(levelUpExp);
+
+    this.toast(`🎁 第${rw.day}天签到：${rw.label} + 升1级经验！`);
+    this.log(
+      `🎁 【${worldName}】第 ${rw.day} 天签到奖励：${rw.label}，并固定获得 +${levelUpExp} EXP（升 1 级经验）！（累计 ${res.record.streakCount} 次）`,
+      '#fde047'
+    );
+    this.saveCurrentSlot(true, true);
+    this.emitHud();
+    return true;
   }
 
   private isAnySubModalOpen(): boolean {
@@ -2083,6 +2469,7 @@ export class GameEngine {
       this.worldMapOpen ||
       this.dungeonOpen ||
       this.socialOpen ||
+      this.checkInOpen ||
       this.tradeModalOpen
     );
   }
@@ -2100,12 +2487,12 @@ export class GameEngine {
     this.worldMapOpen = false;
     this.dungeonOpen = false;
     this.socialOpen = false;
+    this.checkInOpen = false;
   }
 
   public closeAllModals(): void {
     this.closeAllSubModals();
-    this.keys = {};
-    this.mouse.down = false;
+    this.clearLocalInputs();
     this.needsPausedRender = true;
     this.forceFullRedraw = true;
     this.accumulator = 0;
@@ -2370,7 +2757,8 @@ export class GameEngine {
     }
     this.player.skillLevels = res.nextLevels;
     this.skillBooks = res.nextBooks;
-    const slotKey = ['Q', 'E', 'C', 'V'][res.usedBook.targetSlot];
+    const kb = this.account.settings?.keybindings ?? DEFAULT_KEYBINDINGS;
+    const slotKey = [kb.skill1, kb.skill2, kb.skill3, kb.skill4][res.usedBook.targetSlot];
     const skillName = CLASS_DEFS[this.player.classId].skills[res.usedBook.targetSlot].name;
     sfx.lvl();
     this.burst(this.player.x, this.player.y, '#c084fc', 24, 220);
@@ -2590,8 +2978,16 @@ export class GameEngine {
 
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.started) return;
+    if (
+      e.target instanceof HTMLInputElement ||
+      e.target instanceof HTMLTextAreaElement ||
+      e.target instanceof HTMLSelectElement
+    ) {
+      return;
+    }
     sfx.ensure();
     const k = e.key.toLowerCase();
+    const token = normalizeEventKeyToken(e.key, e.code);
     this.keys[k] = true;
     if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) {
       e.preventDefault();
@@ -2608,33 +3004,37 @@ export class GameEngine {
 
     if (this.paused) return;
 
-    if (k === 'b') {
+    const kb = this.account.settings?.keybindings ?? DEFAULT_KEYBINDINGS;
+    const isBound = (action: KeybindingAction): boolean => kb[action] === token;
+    const boundElsewhere = Object.values(kb).includes(token);
+
+    if (isBound('inventory')) {
       this.toggleInventory();
       return;
     }
 
-    if (k === 'n' || k === 'tab') {
+    if (isBound('worldMap') || (!boundElsewhere && token === 'Tab')) {
       e.preventDefault();
       this.toggleWorldMap();
       return;
     }
 
-    if (k === 'm') {
+    if (isBound('mute')) {
       this.toggleMute();
       return;
     }
 
-    if (k === 't') {
+    if (isBound('dungeon')) {
       this.openDungeonModal(!this.dungeonOpen);
       return;
     }
 
-    if (k === 'p') {
+    if (isBound('social')) {
       this.openSocialModal(!this.socialOpen);
       return;
     }
 
-    if (k === 'f') {
+    if (isBound('interact')) {
       this.handleInteract();
       return;
     }
@@ -2643,13 +3043,13 @@ export class GameEngine {
       return;
     }
 
-    if (k === 'j') this.playerAttack('mouse');
-    if (k === 'q' || k === '1') this.useSkillSlot(0);
-    if (k === 'e' || k === '2') this.useSkillSlot(1);
-    if (k === 'c' || k === '3') this.useSkillSlot(2);
-    if (k === 'v' || k === '4') this.useSkillSlot(3);
-    if (k === 'r') this.usePotion();
-    if (k === ' ' || e.key === 'Shift') {
+    if (isBound('attack')) this.playerAttack('mouse');
+    if (isBound('skill1') || (!boundElsewhere && token === '1')) this.useSkillSlot(0);
+    if (isBound('skill2') || (!boundElsewhere && token === '2')) this.useSkillSlot(1);
+    if (isBound('skill3') || (!boundElsewhere && token === '3')) this.useSkillSlot(2);
+    if (isBound('skill4') || (!boundElsewhere && token === '4')) this.useSkillSlot(3);
+    if (isBound('potion')) this.usePotion();
+    if (isBound('dash') || (!boundElsewhere && token === 'Shift')) {
       e.preventDefault();
       this.useDash();
     }
@@ -2797,11 +3197,35 @@ export class GameEngine {
   }
 
   private tryInteractAtScreenPos(sx: number, sy: number): boolean {
-    const wx = sx + this.cam.x;
-    const wy = sy + this.cam.y;
+    const { wx, wy } = this.screenToWorldPx(sx, sy);
     const p = this.player;
     const isTouch = this.touchUiActive || this.usingVirtualControls;
     const { tapHitRadius, maxPlayerReach } = getCanvasTapInteractConfig(isTouch);
+
+    // Prioritize combat: if click/tap lands near an enemy (boss or mob), never intercept for NPC/signpost
+    if (this.boss && Math.hypot(wx - this.boss.x, wy - this.boss.y) <= this.boss.r + 34) {
+      return false;
+    }
+    for (let i = 0; i < this.mobs.length; i++) {
+      const m = this.mobs[i];
+      if (Math.hypot(wx - m.x, wy - m.y) <= m.r + 28) {
+        return false;
+      }
+    }
+
+    let enemyNearPlayer = Boolean(
+      this.boss && Math.hypot(p.x - this.boss.x, p.y - this.boss.y) <= 280
+    );
+    if (!enemyNearPlayer) {
+      for (let i = 0; i < this.mobs.length; i++) {
+        const m = this.mobs[i];
+        if (Math.hypot(p.x - m.x, p.y - m.y) <= 260) {
+          enemyNearPlayer = true;
+          break;
+        }
+      }
+    }
+
     const targets: { kind: InteractTargetKind; x: number; y: number }[] = [];
     if (this.worldId !== 'dungeon') {
       targets.push(
@@ -2821,13 +3245,17 @@ export class GameEngine {
     if (this.world.socialBoard) {
       targets.push({ kind: 'social_board', x: this.world.socialBoard.x, y: this.world.socialBoard.y });
     }
-    targets.push(...this.world.signposts.map((sp) => ({ kind: 'signpost' as InteractTargetKind, x: sp.x, y: sp.y })));
+    if (!enemyNearPlayer) {
+      targets.push(...this.world.signposts.map((sp) => ({ kind: 'signpost' as InteractTargetKind, x: sp.x, y: sp.y })));
+    }
 
     let bestTarget: { kind: InteractTargetKind; tapDist: number } | null = null;
     for (const t of targets) {
       const tapDist = Math.hypot(wx - t.x, wy - t.y);
       const playerDist = Math.hypot(p.x - t.x, p.y - t.y);
-      if (tapDist <= tapHitRadius && playerDist <= maxPlayerReach) {
+      const hitLimit = t.kind === 'signpost' ? Math.min(tapHitRadius, 22) : tapHitRadius;
+      const reachLimit = t.kind === 'signpost' ? Math.min(maxPlayerReach, 68) : maxPlayerReach;
+      if (tapDist <= hitLimit && playerDist <= reachLimit) {
         if (!bestTarget || tapDist < bestTarget.tapDist) {
           bestTarget = { kind: t.kind, tapDist };
         }
@@ -2841,10 +3269,7 @@ export class GameEngine {
   }
 
   private openInteractTarget(kind: InteractTargetKind): void {
-    this.joy = { x: 0, y: 0, active: false };
-    this.virtualAttackHold = false;
-    this.keys = {};
-    this.mouse.down = false;
+    this.clearLocalInputs();
     if (kind === 'merchant') {
       this.closeAllSubModals();
       this.shopOpen = true;
@@ -2956,7 +3381,7 @@ export class GameEngine {
     const diff = getWorldDifficultyMultiplier(targetWorld, this.breakthroughTier);
     this.lightningFlash = 0;
     this.updatePlayerFogReveal(true);
-    this.syncWeatherForWorldAndTime(false);
+    this.syncWeatherForWorldAndTime(false, true);
     sfx.quest();
     this.burst(this.player.x, this.player.y, targetWorld === 'world2' ? '#fb7185' : '#38bdf8', 36, 260);
     this.ring(this.player.x, this.player.y, targetWorld === 'world2' ? '#fb7185' : '#38bdf8', 10, 140, 0.65);
@@ -3097,7 +3522,7 @@ export class GameEngine {
 
     this.lightningFlash = 0;
     this.updatePlayerFogReveal(true);
-    this.syncWeatherForWorldAndTime(false);
+    this.syncWeatherForWorldAndTime(false, true);
     sfx.boss();
     this.burst(this.player.x, this.player.y, floorDef.bossColor, 36, 260);
     this.toast(
@@ -3160,7 +3585,17 @@ export class GameEngine {
     this.emitHud();
   }
 
-  private floatText(x: number, y: number, text: string, color: string, size = 16): void {
+  private floatText(
+    x: number,
+    y: number,
+    text: string,
+    color: string,
+    size = 16,
+    opts?: { isDamage?: boolean }
+  ): void {
+    if (opts?.isDamage && this.account.settings?.showDamageNumbers === false) {
+      return;
+    }
     if (this.floaters.length >= MAX_FLOATERS) {
       this.floaterPool.release(this.floaters[0]);
       this.swapRemoveAt(this.floaters, 0);
@@ -3178,8 +3613,10 @@ export class GameEngine {
   }
 
   private burst(x: number, y: number, color: string, count = 10, power = 150): void {
-    if (this.particles.length >= 260) return;
-    const n = this.particles.length > 150 ? Math.max(2, Math.ceil(count * 0.5)) : count;
+    const scale = getRenderQualityBudget(this.account.settings).particleScale;
+    if (scale <= 0 || this.particles.length >= 260) return;
+    const scaledCount = Math.max(1, Math.round(count * scale));
+    const n = this.particles.length > 150 ? Math.max(2, Math.ceil(scaledCount * 0.5)) : scaledCount;
     for (let i = 0; i < n; i++) {
       const a = Math.random() * TAU;
       const sp = rand(power * 0.3, power);
@@ -3284,14 +3721,16 @@ export class GameEngine {
     baseAng?: number,
     spread = TAU
   ): void {
-    if (this.particles.length >= 260) return;
-    const n = this.particles.length > 150 ? Math.max(3, Math.ceil(count * 0.5)) : count;
+    const scale = getRenderQualityBudget(this.account.settings).particleScale;
+    if (scale <= 0 || this.particles.length >= 285) return;
+    const scaledCount = Math.max(1, Math.round(count * scale));
+    const n = this.particles.length > 170 ? Math.max(3, Math.ceil(scaledCount * 0.55)) : scaledCount;
     for (let i = 0; i < n; i++) {
       const a =
         baseAng !== undefined
           ? baseAng + (Math.random() - 0.5) * spread
           : Math.random() * TAU;
-      const sp = rand(power * 0.45, power);
+      const sp = rand(power * 0.42, power);
       const pt = this.particlePool.acquire();
       pt.ring = false;
       pt.kind = 'shard';
@@ -3299,15 +3738,150 @@ export class GameEngine {
       pt.y = y;
       pt.vx = Math.cos(a) * sp;
       pt.vy = Math.sin(a) * sp;
-      pt.ang = a;
-      pt.spin = 0;
-      pt.life = rand(0.26, 0.58);
-      pt.maxLife = 0.58;
+      pt.ang = a + rand(-0.5, 0.5);
+      pt.spin = rand(-15, 15);
+      pt.width = Math.floor(Math.random() * 4);
+      pt.life = rand(0.28, 0.62);
+      pt.maxLife = pt.life;
       pt.color = color;
-      pt.r = rand(2.6, 4.8);
-      pt.drag = rand(2.6, 4.4);
+      pt.r = rand(2.6, 5.2);
+      pt.drag = rand(2.2, 4.1);
       this.particles.push(pt);
     }
+  }
+
+  private parseColorInt(color: string): number {
+    if (color.startsWith('#')) {
+      const hex = color.slice(1);
+      if (hex.length === 3) {
+        const exp = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+        const v = Number.parseInt(exp, 16);
+        return Number.isFinite(v) ? v : 0xfde047;
+      }
+      if (hex.length >= 6) {
+        const v = Number.parseInt(hex.slice(0, 6), 16);
+        return Number.isFinite(v) ? v : 0xfde047;
+      }
+    }
+    return 0xfde047;
+  }
+
+  private addLightFlash(
+    x: number,
+    y: number,
+    color: string,
+    intensity = 3.2,
+    radius = 8.5,
+    life = 0.28,
+    height = 1.15
+  ): void {
+    const budget = getRenderQualityBudget(this.account.settings);
+    if (budget.lightingQuality === 'off') return;
+    const flash: VfxLightFlash = {
+      x,
+      y,
+      color: this.parseColorInt(color),
+      intensity,
+      radius,
+      life,
+      maxLife: life,
+      height,
+    };
+    if (this.lightFlashes.length >= 16) {
+      let minIdx = 0;
+      let minLife = this.lightFlashes[0].life;
+      for (let i = 1; i < this.lightFlashes.length; i++) {
+        if (this.lightFlashes[i].life < minLife) {
+          minLife = this.lightFlashes[i].life;
+          minIdx = i;
+        }
+      }
+      this.lightFlashes[minIdx] = flash;
+      return;
+    }
+    this.lightFlashes.push(flash);
+  }
+
+  private spawnBeam(
+    x: number,
+    y: number,
+    color: string,
+    w0 = 20,
+    w1 = 48,
+    heightPx = 220,
+    life = 0.42,
+    ang = 0
+  ): void {
+    if (this.particles.length >= 300) return;
+    const pt = this.particlePool.acquire();
+    pt.ring = false;
+    pt.kind = 'beam';
+    pt.x = x;
+    pt.y = y;
+    pt.vx = 0;
+    pt.vy = 0;
+    pt.color = color;
+    pt.r0 = w0;
+    pt.r1 = w1;
+    pt.width = heightPx;
+    pt.ang = ang;
+    pt.spin = 2.8;
+    pt.life = life;
+    pt.maxLife = life;
+    this.particles.push(pt);
+  }
+
+  private spawnBolt(
+    x: number,
+    y: number,
+    color: string,
+    w0 = 24,
+    w1 = 46,
+    heightPx = 290,
+    life = 0.28,
+    ang = 0
+  ): void {
+    if (this.particles.length >= 300) return;
+    const pt = this.particlePool.acquire();
+    pt.ring = false;
+    pt.kind = 'bolt';
+    pt.x = x;
+    pt.y = y;
+    pt.vx = 0;
+    pt.vy = 0;
+    pt.color = color;
+    pt.r0 = w0;
+    pt.r1 = w1;
+    pt.width = heightPx;
+    pt.ang = ang;
+    pt.spin = 0;
+    pt.life = life;
+    pt.maxLife = life;
+    this.particles.push(pt);
+  }
+
+  private spawnDome(
+    x: number,
+    y: number,
+    color: string,
+    r0 = 18,
+    r1 = 78,
+    life = 0.48
+  ): void {
+    if (this.particles.length >= 300) return;
+    const pt = this.particlePool.acquire();
+    pt.ring = false;
+    pt.kind = 'dome';
+    pt.x = x;
+    pt.y = y;
+    pt.vx = 0;
+    pt.vy = 0;
+    pt.color = color;
+    pt.r0 = r0;
+    pt.r1 = r1;
+    pt.life = life;
+    pt.maxLife = life;
+    this.particles.push(pt);
   }
 
   private recordMetaProgress(updates: Record<string, number>, addStones = 0): void {
@@ -3335,10 +3909,18 @@ export class GameEngine {
     }
   }
 
-  private syncWeatherForWorldAndTime(announceTransition = true): void {
-    const next = resolveWeatherForWorldAndTime(this.worldId, this.gameTime, this.weatherSeedOffset);
-    if (next.kind !== this.weather.kind) {
-      this.weather = next;
+  private syncWeatherForWorldAndTime(announceTransition = true, immediateSnap = false): void {
+    const next = this.weatherDebugKind
+      ? WEATHER_DEFS[this.weatherDebugKind]
+      : resolveWeatherForWorldAndTime(this.worldId, this.gameTime, this.weatherSeedOffset);
+    const prevKind = this.weather.kind;
+    this.weather = next;
+
+    if (immediateSnap) {
+      this.weatherSystem = createWeatherSystemState(next.kind);
+    }
+
+    if (next.kind !== prevKind) {
       if (next.kind === 'thunderstorm') {
         this.thunderTimer = rand(3.5, 8.5);
       }
@@ -3353,16 +3935,17 @@ export class GameEngine {
             ? '#e0f2fe'
             : next.kind === 'fog'
             ? '#cbd5e1'
+            : next.kind === 'breeze'
+            ? '#f9a8d4'
             : '#fde047'
         );
       }
-    } else {
-      this.weather = next;
     }
   }
 
   private updateWeather(dt: number, announce = true): void {
-    this.syncWeatherForWorldAndTime(announce);
+    this.syncWeatherForWorldAndTime(announce, false);
+    this.weatherSystem = stepWeatherSystem(this.weatherSystem, this.weather.kind, dt);
     if (this.lightningFlash > 0) {
       this.lightningFlash = Math.max(0, this.lightningFlash - dt * 2.6);
     }
@@ -3469,12 +4052,13 @@ export class GameEngine {
     let ty = p.y - this.vh / 2;
     if (wPx < this.vw) tx = (wPx - this.vw) / 2;
     if (hPx < this.vh) ty = (hPx - this.vh) / 2;
-    const k = Math.min(1, dt * 11);
+    const k = expDampFactor(11, dt);
     this.cam.x += (clamp(tx, 0, Math.max(0, wPx - this.vw)) - this.cam.x) * k;
     this.cam.y += (clamp(ty, 0, Math.max(0, hPx - this.vh)) - this.cam.y) * k;
 
-    this.mouse.wx = this.mouse.x + this.cam.x;
-    this.mouse.wy = this.mouse.y + this.cam.y;
+    const ptrWorld = this.screenToWorldPx(this.mouse.x, this.mouse.y);
+    this.mouse.wx = ptrWorld.wx;
+    this.mouse.wy = ptrWorld.wy;
 
     p.stunTimer = Math.max(0, p.stunTimer - dt);
     p.slowTimer = Math.max(0, p.slowTimer - dt);
@@ -3482,6 +4066,8 @@ export class GameEngine {
       p.shieldTimer = Math.max(0, p.shieldTimer - dt);
       if (p.shieldTimer <= 0) p.shieldHp = 0;
     }
+
+    const uiBlockingInput = this.paused || this.isAnySubModalOpen();
 
     if (p.dashTime > 0) {
       p.dashTime = Math.max(0, p.dashTime - dt);
@@ -3491,7 +4077,7 @@ export class GameEngine {
       if (Math.floor(p.dashTime * 60) % 2 === 0) {
         this.spawnAfterimage(p.x, p.y, p.r, p.facingAng, p.classId, 0.24, 0.24);
       }
-    } else if (p.stunTimer <= 0) {
+    } else if (!uiBlockingInput && p.stunTimer <= 0) {
       let mx = 0;
       let my = 0;
       if (this.keys['w'] || this.keys['arrowup']) my -= 1;
@@ -3537,9 +4123,10 @@ export class GameEngine {
       }
     } else {
       p.moving = false;
+      p.walkPhase += dt * 2;
     }
 
-    if (!p.moving && !this.usingVirtualControls && p.swing <= 0 && !this.mouse.down) {
+    if (!uiBlockingInput && !p.moving && !this.usingVirtualControls && p.swing <= 0 && !this.mouse.down) {
       p.facingAng = Math.atan2(this.mouse.wy - p.y, this.mouse.wx - p.x);
     }
 
@@ -3553,10 +4140,16 @@ export class GameEngine {
     p.dashCd = Math.max(0, p.dashCd - dt);
     p.potCd = Math.max(0, p.potCd - dt);
     p.swing = Math.max(0, p.swing - dt);
+    if ((p.comboSwingTimer ?? 0) > 0) {
+      p.comboSwingTimer = Math.max(0, (p.comboSwingTimer ?? 0) - dt);
+      if (p.comboSwingTimer <= 0) {
+        p.comboStep = 0;
+      }
+    }
     p.invuln = Math.max(0, p.invuln - dt);
     p.hurtFlash = Math.max(0, p.hurtFlash - dt);
 
-    if (p.stunTimer <= 0) {
+    if (!uiBlockingInput && p.stunTimer <= 0) {
       if (this.virtualAttackHold) {
         this.playerAttack('virtual');
       } else if (this.mouse.down) {
@@ -3589,11 +4182,33 @@ export class GameEngine {
         this.releaseDropAt(i);
         continue;
       }
+      const bounceRes = stepDropBouncePhysics(d, dt, (nx, ny) =>
+        isFree(this.world.tiles, nx, ny, 8)
+      );
+      if (bounceRes.bounced && bounceRes.impactPower >= 0.45) {
+        const rarity =
+          d.gearItem?.rarity ??
+          d.skillBook?.rarity ??
+          (d.materialId ? MATERIAL_MAP[d.materialId]?.rarity : undefined);
+        const prof = getDropVisualProfile(d.kind, rarity);
+        this.ring(
+          d.x,
+          d.y,
+          prof.color,
+          2,
+          Math.max(10, Math.round(prof.ringRadius * 0.46)),
+          0.22
+        );
+      }
+      if ((d.spawnAge ?? 1) < DROP_MAGNET_DELAY) {
+        continue;
+      }
       const dd = Math.hypot(d.x - p.x, d.y - p.y);
       if (dd < 98) {
         const a = Math.atan2(p.y - d.y, p.x - d.x);
-        d.x += Math.cos(a) * dt * 410;
-        d.y += Math.sin(a) * dt * 410;
+        d.x += Math.cos(a) * dt * 420;
+        d.y += Math.sin(a) * dt * 420;
+        d.z = lerp(d.z ?? 0, 7, expDampFactor(10, dt));
       }
       if (dd < 28) {
         this.pickup(d);
@@ -3619,12 +4234,28 @@ export class GameEngine {
       if (pt.spin) {
         pt.ang = (pt.ang ?? 0) + pt.spin * dt;
       }
-      if (pt.ring || pt.kind === 'ring' || pt.kind === 'rune' || pt.kind === 'slash') continue;
+      if (
+        pt.ring ||
+        pt.kind === 'ring' ||
+        pt.kind === 'rune' ||
+        pt.kind === 'slash' ||
+        pt.kind === 'beam' ||
+        pt.kind === 'bolt' ||
+        pt.kind === 'dome'
+      ) continue;
       pt.x += (pt.vx ?? 0) * dt;
       pt.y += (pt.vy ?? 0) * dt;
-      const dr = 1 - dt * (pt.drag || 3.2);
+      const dr = 1 - expDampFactor(pt.drag || 3.2, dt);
       pt.vx = (pt.vx ?? 0) * dr;
       pt.vy = (pt.vy ?? 0) * dr;
+    }
+
+    for (let i = this.lightFlashes.length - 1; i >= 0; i--) {
+      const lf = this.lightFlashes[i];
+      lf.life -= dt;
+      if (lf.life <= 0) {
+        this.swapRemoveAt(this.lightFlashes, i);
+      }
     }
 
     for (let i = this.warnings.length - 1; i >= 0; i--) {
@@ -3636,12 +4267,27 @@ export class GameEngine {
       }
     }
 
+    if (this.scheduledVfx.length > 0) {
+      for (let i = this.scheduledVfx.length - 1; i >= 0; i--) {
+        const item = this.scheduledVfx[i];
+        if (!item || item.resetSeq !== this.worldResetSeq) {
+          this.swapRemoveAt(this.scheduledVfx, i);
+          continue;
+        }
+        item.delay -= dt;
+        if (item.delay <= 0) {
+          this.swapRemoveAt(this.scheduledVfx, i);
+          item.fn();
+        }
+      }
+    }
+
     for (let i = this.floaters.length - 1; i >= 0; i--) {
       const f = this.floaters[i];
       f.life -= dt * 1.3;
       f.y += f.vy * dt;
-      f.vy *= 1 - dt * 2.2;
-      f.scale = lerp(f.scale, 1, dt * 10);
+      f.vy *= 1 - expDampFactor(2.2, dt);
+      f.scale = lerp(f.scale, 1, expDampFactor(10, dt));
       if (f.life <= 0) {
         this.floaterPool.release(f);
         this.swapRemoveAt(this.floaters, i);
@@ -3698,28 +4344,9 @@ export class GameEngine {
 
     // 联机房间平滑插值 + 80ms 双向状态同步 + 90ms 世界怪物/首领权威快照同步
     if (this.playMode === 'online') {
-      const lerpAlpha = Math.min(1, dt * 14);
+      const nowMs = Date.now();
       for (let i = 0; i < this.remotePlayers.length; i++) {
-        const rp = this.remotePlayers[i];
-        const dx = rp.targetX - rp.x;
-        const dy = rp.targetY - rp.y;
-        const d = Math.hypot(dx, dy);
-        if (d > 420) {
-          rp.x = rp.targetX;
-          rp.y = rp.targetY;
-        } else if (d > 0.35) {
-          rp.x = lerp(rp.x, rp.targetX, lerpAlpha);
-          rp.y = lerp(rp.y, rp.targetY, lerpAlpha);
-        }
-        rp.moving = d > 1.8;
-        rp.walkPhase += dt * (rp.moving ? 11 : 2);
-        rp.facingAng += angDiff(rp.facingAng, rp.targetFacingAng) * Math.min(1, dt * 16);
-        if (rp.swing > 0) {
-          rp.swing = Math.max(0, rp.swing - dt);
-        } else if (rp.isAttacking) {
-          rp.swingTotal = 0.24;
-          rp.swing = 0.24;
-        }
+        stepRemotePlayerState(this.remotePlayers[i], dt, nowMs);
       }
 
       this.netSyncTimer -= dt;
@@ -3773,14 +4400,26 @@ export class GameEngine {
       def.archetype === 'mage' ||
       def.archetype === 'healer' ||
       def.weaponKind === 'celestial_blade';
-    const maxRange = isRanged ? 480 : 195;
+    const maxRange = p.classId === 'storm_archmage' ? 760 : isRanged ? 480 : 195;
     const fallback = this.joy.active
       ? Math.atan2(this.joy.y, this.joy.x)
       : !this.usingVirtualControls
       ? Math.atan2(this.mouse.wy - p.y, this.mouse.wx - p.x)
       : p.facingAng;
-    // 电脑端与移动端均自动索敌最近目标
-    return computeAutoAimAngle(p.x, p.y, fallback, maxRange, this.mobs, this.boss);
+    const settings = this.account.settings;
+    if (settings?.autoAimEnabled === false) {
+      return fallback;
+    }
+    const priority = settings?.targetPriority ?? 'nearest';
+    return computeAutoAimAngle(
+      p.x,
+      p.y,
+      fallback,
+      maxRange,
+      this.mobs,
+      this.boss ? { ...this.boss, isBoss: true } : null,
+      priority
+    );
   }
 
   private getEffectiveCritChance(): number {
@@ -3861,6 +4500,12 @@ export class GameEngine {
     p.attackCd = getEffectiveBasicCooldown(def.basicCooldown, p.attackSpeed);
     p.swingTotal = Math.min(0.28, p.attackCd * 0.78);
     p.swing = p.swingTotal;
+    const nextCombo = (p.comboSwingTimer ?? 0) > 0 ? ((p.comboStep ?? 0) + 1) % 3 : 0;
+    p.comboStep = nextCombo;
+    p.comboSwingTimer = 1.15;
+    p.swingDir = nextCombo === 1 ? -1 : 1;
+    p.swingKind = 'basic';
+    this.localAttackSeq++;
     const ang = this.getCombatAimAngle(source);
     p.facingAng = ang;
     p.cloak = 1;
@@ -3869,17 +4514,23 @@ export class GameEngine {
     if (def.weaponKind === 'staff' || def.weaponKind === 'scepter' || def.weaponKind === 'harp') {
       const boltColor = def.accentColor;
       const isHealerBolt = def.weaponKind === 'scepter' || def.weaponKind === 'harp';
+      const isStormArchmage = p.classId === 'storm_archmage';
+      const boltSpeed = isHealerBolt ? 520 : isStormArchmage ? 690 : 495;
+      const boltLife = isStormArchmage ? 1.32 : 1.05;
+      const boltDmgMult = isHealerBolt ? 1.08 : isStormArchmage ? 1.48 : 1.22;
+      const boltRadius = isHealerBolt ? 7 : isStormArchmage ? 9 : 7.5;
       this.spawnProjectile(
         p.x + Math.cos(ang) * 20,
         p.y + Math.sin(ang) * 20,
-        Math.cos(ang) * (isHealerBolt ? 520 : 495),
-        Math.sin(ang) * (isHealerBolt ? 520 : 495),
-        isHealerBolt ? 7 : 7.5,
-        p.atk * (isHealerBolt ? 1.08 : 1.22),
-        1.05,
+        Math.cos(ang) * boltSpeed,
+        Math.sin(ang) * boltSpeed,
+        boltRadius,
+        p.atk * boltDmgMult,
+        boltLife,
         'player',
         boltColor,
         {
+          pierce: isStormArchmage ? 1 : 0,
           freezeSec: p.classId === 'frostmage' || p.classId === 'time_chronomancer' ? 1.4 : 0,
           lifestealRatio: p.classId === 'necromancer' || p.classId === 'soul_weaver' ? 0.12 : 0,
           isFire: isFireBasic,
@@ -3889,16 +4540,36 @@ export class GameEngine {
         const selfHeal = Math.max(2, Math.round(p.maxHp * 0.025));
         p.hp = Math.min(p.maxHp, p.hp + selfHeal);
       }
-      this.burst(p.x + Math.cos(ang) * 22, p.y + Math.sin(ang) * 22, boltColor, 5, 100);
+      const basicVfx: Extract<PlayerVfxPayload['vfx'], { kind: 'basic' }> = {
+        kind: 'basic',
+        classId: p.classId,
+        weaponKind: def.weaponKind,
+        color: boltColor,
+        swingTotal: p.swingTotal,
+        comboStep: p.comboStep,
+        swingDir: p.swingDir,
+        proj: {
+          speed: boltSpeed,
+          life: boltLife,
+          r: boltRadius,
+          shape: 'orb',
+          isFire: isFireBasic,
+          spawnOffset: 20,
+        },
+      };
+      this.playBasicComboVfx(p.x, p.y, ang, basicVfx);
       sfx.arcane();
+      this.emitLocalPlayerVfx(ang, this.localAttackSeq, basicVfx);
     } else if (def.weaponKind === 'bow' || def.weaponKind === 'crossbow') {
       const isXbow = def.weaponKind === 'crossbow';
+      const arrowSpeed = isXbow ? 700 : 635;
+      const arrowRadius = isXbow ? 6.5 : 5.5;
       this.spawnProjectile(
         p.x + Math.cos(ang) * 20,
         p.y + Math.sin(ang) * 20,
-        Math.cos(ang) * (isXbow ? 700 : 635),
-        Math.sin(ang) * (isXbow ? 700 : 635),
-        isXbow ? 6.5 : 5.5,
+        Math.cos(ang) * arrowSpeed,
+        Math.sin(ang) * arrowSpeed,
+        arrowRadius,
         p.atk * (isXbow ? 1.18 : 1.04),
         0.92,
         'player',
@@ -3908,8 +4579,26 @@ export class GameEngine {
           isFire: isFireBasic,
         }
       );
-      this.burst(p.x + Math.cos(ang) * 20, p.y + Math.sin(ang) * 20, def.accentColor, 4, 90);
+      const basicVfx: Extract<PlayerVfxPayload['vfx'], { kind: 'basic' }> = {
+        kind: 'basic',
+        classId: p.classId,
+        weaponKind: def.weaponKind,
+        color: def.accentColor,
+        swingTotal: p.swingTotal,
+        comboStep: p.comboStep,
+        swingDir: p.swingDir,
+        proj: {
+          speed: arrowSpeed,
+          life: 0.92,
+          r: arrowRadius,
+          shape: 'orb',
+          isFire: isFireBasic,
+          spawnOffset: 20,
+        },
+      };
+      this.playBasicComboVfx(p.x, p.y, ang, basicVfx);
       sfx.bow();
+      this.emitLocalPlayerVfx(ang, this.localAttackSeq, basicVfx);
     } else if (def.weaponKind === 'celestial_blade') {
       const hitAny = this.meleeSweep(ang, 94, 1.32, 1.05, 200, { isFire: isFireBasic });
       this.spawnProjectile(
@@ -3928,10 +4617,29 @@ export class GameEngine {
           isFire: isFireBasic,
         }
       );
-      this.spawnSlashArc(p.x, p.y, def.accentColor, ang, 30, 82, 2.2, 12, 0.24, 3.2);
-      this.spawnShardBurst(p.x + Math.cos(ang) * 44, p.y + Math.sin(ang) * 44, def.accentColor, 6, 150, ang, 1.4);
+      const basicVfx: Extract<PlayerVfxPayload['vfx'], { kind: 'basic' }> = {
+        kind: 'basic',
+        classId: p.classId,
+        weaponKind: def.weaponKind,
+        color: def.accentColor,
+        swingTotal: p.swingTotal,
+        comboStep: p.comboStep,
+        swingDir: p.swingDir,
+        reach: 94,
+        halfArc: 1.32,
+        proj: {
+          speed: 610,
+          life: 0.72,
+          r: 7,
+          shape: 'crescent',
+          isFire: isFireBasic,
+          spawnOffset: 24,
+        },
+      };
+      this.playBasicComboVfx(p.x, p.y, ang, basicVfx);
       sfx.swing();
       if (hitAny) this.camShake = Math.min(this.camShake + 2.8, 9);
+      this.emitLocalPlayerVfx(ang, this.localAttackSeq, basicVfx);
     } else {
       const reach =
         def.weaponKind === 'spear'
@@ -3966,10 +4674,105 @@ export class GameEngine {
           isFire: isFireBasic,
         }
       );
-      this.spawnSlashArc(p.x, p.y, def.accentColor, ang, 24, reach * 0.82, half * 1.6, 11, 0.21);
-      this.spawnShardBurst(p.x + Math.cos(ang) * 40, p.y + Math.sin(ang) * 40, def.accentColor, 5, 130, ang, 1.3);
+      const basicVfx: Extract<PlayerVfxPayload['vfx'], { kind: 'basic' }> = {
+        kind: 'basic',
+        classId: p.classId,
+        weaponKind: def.weaponKind,
+        color: def.accentColor,
+        swingTotal: p.swingTotal,
+        comboStep: p.comboStep,
+        swingDir: p.swingDir,
+        reach,
+        halfArc: half,
+      };
+      this.playBasicComboVfx(p.x, p.y, ang, basicVfx);
       sfx.swing();
       if (hitAny) this.camShake = Math.min(this.camShake + 2.6, 9);
+      this.emitLocalPlayerVfx(ang, this.localAttackSeq, basicVfx);
+    }
+  }
+
+  private playBasicComboVfx(
+    x: number,
+    y: number,
+    ang: number,
+    vfx: Extract<PlayerVfxPayload['vfx'], { kind: 'basic' }>
+  ): void {
+    const step = vfx.comboStep ?? 0;
+    const dir = vfx.swingDir ?? 1;
+    const color = vfx.color;
+
+    if (vfx.weaponKind === 'celestial_blade') {
+      const outerR = step === 2 ? 96 : 82;
+      const arcSpan = step === 2 ? 2.6 : 2.2;
+      this.spawnSlashArc(x, y, color, ang + dir * 0.08, 30, outerR, arcSpan, step === 2 ? 15 : 12, 0.24, dir * 3.8);
+      this.spawnShardBurst(
+        x + Math.cos(ang) * 44,
+        y + Math.sin(ang) * 44,
+        color,
+        step === 2 ? 10 : 6,
+        step === 2 ? 185 : 150,
+        ang,
+        1.5
+      );
+      if (step === 2) {
+        this.ring(x + Math.cos(ang) * 34, y + Math.sin(ang) * 34, '#fde047', 6, 48, 0.28);
+        this.addLightFlash(x + Math.cos(ang) * 40, y + Math.sin(ang) * 40, color, 2.2, 6.2, 0.2, 0.9);
+        this.scheduleVfx(0.07, () => {
+          this.spawnSlashArc(x, y, '#fef08a', ang - dir * 0.14, 34, 102, 2.4, 13, 0.22, -dir * 4.4);
+        });
+      }
+      return;
+    }
+
+    if (vfx.proj) {
+      const offset = vfx.proj.spawnOffset ?? 20;
+      const mx = x + Math.cos(ang) * offset;
+      const my = y + Math.sin(ang) * offset;
+      this.burst(mx, my, color, step === 2 ? 8 : 5, step === 2 ? 130 : 95);
+      if (step === 1) {
+        this.ring(mx, my, color, 3, 18, 0.18);
+      } else if (step === 2) {
+        this.ring(mx, my, '#fde047', 5, 28, 0.24);
+        this.spawnShardBurst(mx, my, color, 7, 140, ang, 0.85);
+        this.addLightFlash(mx, my, color, 2.1, 5.8, 0.18, 0.9);
+      }
+      return;
+    }
+
+    const reach = vfx.reach ?? 86;
+    const half = vfx.halfArc ?? 1.2;
+    const outerR = step === 2 ? reach * 0.96 : reach * 0.82;
+    const arcW = step === 2 ? half * 1.9 : half * 1.6;
+    this.spawnSlashArc(
+      x,
+      y,
+      color,
+      ang + dir * 0.12,
+      24,
+      outerR,
+      arcW,
+      step === 2 ? 14 : 11,
+      step === 2 ? 0.25 : 0.21,
+      dir * 2.6
+    );
+    this.spawnShardBurst(
+      x + Math.cos(ang) * 40,
+      y + Math.sin(ang) * 40,
+      color,
+      step === 2 ? 9 : 5,
+      step === 2 ? 175 : 130,
+      ang,
+      1.35
+    );
+    if (step === 2) {
+      const hitCenterX = x + Math.cos(ang) * reach * 0.52;
+      const hitCenterY = y + Math.sin(ang) * reach * 0.52;
+      this.ring(hitCenterX, hitCenterY, '#fde047', 6, 42, 0.28);
+      this.addLightFlash(hitCenterX, hitCenterY, color, 2.2, 6.0, 0.2, 0.9);
+      this.scheduleVfx(0.06, () => {
+        this.spawnSlashArc(x, y, '#fef08a', ang - dir * 0.18, 26, reach * 1.02, half * 1.75, 12, 0.2, -dir * 3.4);
+      });
     }
   }
 
@@ -3991,19 +4794,35 @@ export class GameEngine {
 
     const ang = this.getCombatAimAngle(source);
     p.facingAng = ang;
+    p.swingTotal = skill.pattern === 'spin_aoe' ? 0.42 : 0.34;
+    p.swing = p.swingTotal;
+    p.swingKind = 'skill';
+    p.swingDir = skill.pattern === 'spin_aoe' ? 1 : p.swingDir === -1 ? 1 : -1;
+    p.cloak = 1;
+    this.localAttackSeq++;
+    const skillAttackSeq = this.localAttackSeq;
 
+    const startX = p.x;
+    const startY = p.y;
     const radius = Math.max(80, skill.range || 140);
     const isFireSkill = isFireElementalAttack(p.classId, skill.name);
+    let skillCastX: number | undefined;
+    let skillCastY: number | undefined;
+    let skillEndX: number | undefined;
+    let skillEndY: number | undefined;
+    let skillHealHp: number | undefined;
+    let skillShieldHp: number | undefined;
+    let skillProjCount: number | undefined;
+    let skillSpread: number | undefined;
+    let skillProjSpeed: number | undefined;
+    let skillProjLife: number | undefined;
+    let skillProjRadius: number | undefined;
+    let skillProjShape: 'orb' | 'trident' | 'crescent' | undefined;
+    let skillExplosive: boolean | undefined;
+    let skillExplodeRadius: number | undefined;
 
     if (skill.pattern === 'spin_aoe') {
-      p.swingTotal = 0.42;
-      p.swing = 0.42;
       this.camShake = 8;
-      this.spawnRuneRing(p.x, p.y, color, 16, radius, 0.46, ang, 6.2);
-      this.spawnSlashArc(p.x, p.y, color, ang, 30, radius * 0.92, 4.6, 16, 0.34, 14);
-      this.spawnSlashArc(p.x, p.y, '#991b1b', ang + Math.PI, 24, radius * 0.78, 4.2, 12, 0.32, 14);
-      this.spawnShardBurst(p.x, p.y, color, 20, 320);
-      this.burst(p.x, p.y, '#4c1d95', 10, 210);
       sfx.whirl();
       this.meleeSweep(ang, radius, Math.PI, mult, 250, {
         lifestealRatio: skill.lifestealRatio,
@@ -4014,11 +4833,6 @@ export class GameEngine {
       });
     } else if (skill.pattern === 'stun_slam') {
       this.camShake = 10;
-      this.spawnRuneRing(p.x, p.y, color, 14, radius, 0.52, ang, -3.5);
-      this.ring(p.x, p.y, '#fbbf24', 10, radius * 0.65, 0.38);
-      this.spawnSlashArc(p.x, p.y, color, ang, 24, radius * 0.88, 2.7, 18, 0.28);
-      this.spawnShardBurst(p.x, p.y, color, 22, 310);
-      this.burst(p.x, p.y, '#7f1d1d', 12, 230);
       sfx.bash();
       this.meleeSweep(ang, radius, Math.PI, mult, 300, {
         stunSec: skill.stunDur ?? 1.8,
@@ -4034,11 +4848,9 @@ export class GameEngine {
       hitMobs.clear();
       let hitBoss = false;
       p.invuln = Math.max(p.invuln, 0.42);
-      this.spawnSlashArc(p.x, p.y, color, ang, 22, 74, 2.1, 14, 0.24);
       const startSeq = this.worldResetSeq;
       for (let s = 0; s < steps; s++) {
         if (this.worldResetSeq !== startSeq) break;
-        this.spawnAfterimage(p.x, p.y, p.r, ang, p.classId, 0.34 - s * 0.015, 0.34);
         moveEnt(
           this.world.tiles,
           p,
@@ -4074,70 +4886,121 @@ export class GameEngine {
         }
       }
       hitMobs.clear();
-      this.spawnSlashArc(p.x, p.y, color, ang, 26, 94, 2.5, 16, 0.28);
-      this.spawnRuneRing(p.x, p.y, color, 10, 88, 0.38, ang, 5.2);
-      this.spawnShardBurst(p.x, p.y, color, 18, 260, ang, 2.2);
+      skillEndX = p.x;
+      skillEndY = p.y;
       sfx.crit();
     } else if (skill.pattern === 'cone_volley') {
       const count = Math.max(3, skill.projCount ?? 5);
       const totalSpread = skill.spread ?? 0.56;
+      const projSpeed = skill.range >= 600 ? 740 : 630;
+      const projLife = Math.max(0.98, skill.range / projSpeed);
+      const pierceCount = skill.pierce ? (skill.range >= 600 ? 3 : 2) : 0;
+      const projRadius = skill.range >= 600 ? 8 : 7;
+      const projShape = def.archetype === 'archer' ? 'trident' : 'crescent';
+      skillProjCount = count;
+      skillSpread = totalSpread;
+      skillProjSpeed = projSpeed;
+      skillProjLife = projLife;
+      skillProjRadius = projRadius;
+      skillProjShape = projShape;
       for (let i = 0; i < count; i++) {
         const offset = count === 1 ? 0 : -totalSpread / 2 + (totalSpread * i) / (count - 1);
         const a = ang + offset;
         this.spawnProjectile(
           p.x + Math.cos(a) * 20,
           p.y + Math.sin(a) * 20,
-          Math.cos(a) * 630,
-          Math.sin(a) * 630,
-          7,
+          Math.cos(a) * projSpeed,
+          Math.sin(a) * projSpeed,
+          projRadius,
           p.atk * (mult / Math.max(1.8, count * 0.48)),
-          0.98,
+          projLife,
           'player',
           color,
           {
-            pierce: skill.pierce ? 2 : 0,
+            pierce: pierceCount,
             freezeSec: skill.slowDur ?? 0,
             stunSec: skill.stunDur ?? 0,
             lifestealRatio: skill.lifestealRatio ?? 0,
-            shape: def.archetype === 'archer' ? 'trident' : 'crescent',
+            shape: projShape,
             isFire: isFireSkill,
           }
         );
       }
-      this.spawnSlashArc(p.x, p.y, color, ang, 22, 68, totalSpread + 0.5, 10, 0.24);
-      this.spawnShardBurst(p.x + Math.cos(ang) * 22, p.y + Math.sin(ang) * 22, color, 14, 210, ang, totalSpread + 0.4);
       sfx.bow();
     } else if (skill.pattern === 'heavy_projectile') {
+      const projSpeed = skill.range >= 600 ? 690 : 560;
+      const projLife = Math.max(1.3, skill.range / projSpeed);
+      const projRadius = skill.range >= 600 ? 15 : 12;
+      const projShape = def.archetype === 'archer' ? 'trident' : 'crescent';
+      const explosive = Boolean(skill.explodeRadius);
+      const explodeRadius = skill.explodeRadius ?? 88;
+      skillProjSpeed = projSpeed;
+      skillProjLife = projLife;
+      skillProjRadius = projRadius;
+      skillProjShape = projShape;
+      skillExplosive = explosive;
+      skillExplodeRadius = explodeRadius;
       this.spawnProjectile(
         p.x + Math.cos(ang) * 24,
         p.y + Math.sin(ang) * 24,
-        Math.cos(ang) * 560,
-        Math.sin(ang) * 560,
-        12,
+        Math.cos(ang) * projSpeed,
+        Math.sin(ang) * projSpeed,
+        projRadius,
         p.atk * mult,
-        1.3,
+        projLife,
         'player',
         color,
         {
-          explosive: Boolean(skill.explodeRadius),
+          explosive,
+          explodeRadius,
           pierce: skill.pierce ? 3 : 0,
           freezeSec: skill.slowDur ?? 0,
           stunSec: skill.stunDur ?? 0,
           lifestealRatio: skill.lifestealRatio ?? 0,
-          shape: def.archetype === 'archer' ? 'trident' : 'crescent',
+          shape: projShape,
           isFire: isFireSkill,
         }
       );
-      this.spawnRuneRing(p.x, p.y, color, 8, 56, 0.34, ang, 4.0);
-      this.spawnShardBurst(p.x + Math.cos(ang) * 24, p.y + Math.sin(ang) * 24, color, 14, 220, ang, 1.1);
       if (def.archetype === 'mage') sfx.fire();
       else sfx.bow();
     } else if (skill.pattern === 'aoe_blast') {
+      let castX = p.x;
+      let castY = p.y;
+      if (skill.castDistance && skill.castDistance > 0) {
+        const searchCap = skill.castDistance + 60;
+        let bestDistSq = searchCap * searchCap;
+        let bestTarget: { x: number; y: number } | null = null;
+        for (let i = 0; i < this.mobs.length; i++) {
+          const m = this.mobs[i];
+          if (!m) continue;
+          const dx = m.x - p.x;
+          const dy = m.y - p.y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq <= bestDistSq) {
+            bestDistSq = dSq;
+            bestTarget = m;
+          }
+        }
+        if (this.boss) {
+          const dx = this.boss.x - p.x;
+          const dy = this.boss.y - p.y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq <= bestDistSq) {
+            bestTarget = this.boss;
+          }
+        }
+        if (bestTarget) {
+          castX = bestTarget.x;
+          castY = bestTarget.y;
+        } else {
+          const forwardDist = Math.min(skill.castDistance * 0.72, 380);
+          castX = p.x + Math.cos(ang) * forwardDist;
+          castY = p.y + Math.sin(ang) * forwardDist;
+        }
+      }
+      skillCastX = castX;
+      skillCastY = castY;
       this.camShake = 9;
-      this.spawnRuneRing(p.x, p.y, color, 14, radius, 0.56, ang, 4.4);
-      this.ring(p.x, p.y, '#4c1d95', 10, radius * 0.72, 0.42);
-      this.spawnShardBurst(p.x, p.y, color, 24, 310);
-      this.burst(p.x, p.y, '#0f172a', 10, 220);
       sfx.ice();
       let drained = 0;
       const startSeq = this.worldResetSeq;
@@ -4146,21 +5009,25 @@ export class GameEngine {
         if (i >= this.mobs.length) continue;
         const m = this.mobs[i];
         if (!m) continue;
-        if (dist(p, m) > radius + m.r) continue;
+        if (Math.hypot(m.x - castX, m.y - castY) > radius + m.r) continue;
         if (skill.slowDur) m.freezeTimer = Math.max(m.freezeTimer, skill.slowDur);
         if (skill.stunDur) m.stunTimer = Math.max(m.stunTimer, skill.stunDur);
         const { dmg, crit } = this.rollPlayerDmg(mult, skill.forceCrit, isFireSkill);
-        this.damageMob(m, dmg, crit, p.x, p.y, 240, {
+        this.damageMob(m, dmg, crit, castX, castY, 240, {
           stunSec: skill.stunDur,
           freezeSec: skill.slowDur,
         });
         if (skill.lifestealRatio) drained += Math.round(dmg * skill.lifestealRatio);
       }
-      if (this.worldResetSeq === startSeq && this.boss && dist(p, this.boss) < radius + this.boss.r) {
+      if (
+        this.worldResetSeq === startSeq &&
+        this.boss &&
+        Math.hypot(this.boss.x - castX, this.boss.y - castY) < radius + this.boss.r
+      ) {
         if (skill.slowDur) this.boss.freezeTimer = Math.max(this.boss.freezeTimer, skill.slowDur * 0.6);
         if (skill.stunDur) this.boss.stunTimer = Math.max(this.boss.stunTimer, skill.stunDur * 0.45);
         const { dmg, crit } = this.rollPlayerDmg(mult * 0.9, skill.forceCrit, isFireSkill);
-        this.damageBoss(dmg, crit, p.x, p.y, 100, {
+        this.damageBoss(dmg, crit, castX, castY, 100, {
           stunSec: skill.stunDur ? skill.stunDur * 0.45 : undefined,
           freezeSec: skill.slowDur ? skill.slowDur * 0.6 : undefined,
         });
@@ -4174,14 +5041,13 @@ export class GameEngine {
       const healPct = skill.healPct ?? 0.28;
       const healHp = Math.max(12, Math.round(p.maxHp * healPct * (1 + (skillLv - 1) * 0.08)));
       const shieldHp = skill.shieldPct ? Math.round(p.maxHp * skill.shieldPct) : 0;
+      skillHealHp = healHp;
+      skillShieldHp = shieldHp > 0 ? shieldHp : undefined;
       p.hp = Math.min(p.maxHp, p.hp + healHp);
       if (shieldHp > 0) {
         p.shieldHp = Math.max(p.shieldHp, shieldHp);
         p.shieldTimer = Math.max(p.shieldTimer, 6);
       }
-      this.spawnRuneRing(p.x, p.y, '#4ade80', 12, radius, 0.56, ang, 3.2);
-      this.ring(p.x, p.y, '#fde047', 10, radius * 0.68, 0.44);
-      this.spawnShardBurst(p.x, p.y, color, 18, 220);
       this.floatText(p.x, p.y - 34, `+${healHp} 圣愈`, '#4ade80', 17);
       sfx.potion();
       if (this.playMode === 'online' && this.party && this.party.members.length > 1) {
@@ -4192,11 +5058,9 @@ export class GameEngine {
       }
     } else if (skill.pattern === 'shield_fortify') {
       const shieldHp = Math.max(18, Math.round(p.maxHp * (skill.shieldPct ?? 0.26) * (1 + (skillLv - 1) * 0.08)));
+      skillShieldHp = shieldHp;
       p.shieldHp = Math.max(p.shieldHp, shieldHp);
       p.shieldTimer = 6.5;
-      this.spawnRuneRing(p.x, p.y, '#93c5fd', 12, radius, 0.54, ang, -3.6);
-      this.ring(p.x, p.y, '#f59e0b', 16, radius * 0.72, 0.4);
-      this.spawnShardBurst(p.x, p.y, color, 18, 230);
       this.floatText(p.x, p.y - 34, `护盾 +${shieldHp}`, '#93c5fd', 16);
       sfx.bash();
       if (this.playMode === 'online' && this.party && this.party.members.length > 1) {
@@ -4207,9 +5071,6 @@ export class GameEngine {
       }
     } else if (skill.pattern === 'vortex_pull') {
       this.camShake = 9;
-      this.spawnRuneRing(p.x, p.y, color, radius, 22, 0.55, ang, -6.5);
-      this.ring(p.x, p.y, '#7e22ce', radius * 0.7, 16, 0.46);
-      this.spawnShardBurst(p.x, p.y, color, 22, 260);
       sfx.arcane();
       const startSeq = this.worldResetSeq;
       for (let i = this.mobs.length - 1; i >= 0; i--) {
@@ -4241,8 +5102,239 @@ export class GameEngine {
       }
     }
 
+    const skillVfx: Extract<PlayerVfxPayload['vfx'], { kind: 'skill' }> = {
+      kind: 'skill',
+      pattern: skill.pattern,
+      classId: p.classId,
+      archetype: def.archetype,
+      color,
+      radius,
+      swingTotal: p.swingTotal,
+      swingDir: p.swingDir,
+      castX: skillCastX !== undefined ? Math.round(skillCastX * 10) / 10 : undefined,
+      castY: skillCastY !== undefined ? Math.round(skillCastY * 10) / 10 : undefined,
+      endX: skillEndX !== undefined ? Math.round(skillEndX * 10) / 10 : undefined,
+      endY: skillEndY !== undefined ? Math.round(skillEndY * 10) / 10 : undefined,
+      healHp: skillHealHp,
+      shieldHp: skillShieldHp,
+      projCount: skillProjCount,
+      spread: skillSpread,
+      projSpeed: skillProjSpeed,
+      projLife: skillProjLife,
+      projRadius: skillProjRadius,
+      projShape: skillProjShape,
+      isFire: isFireSkill,
+      explosive: skillExplosive,
+      explodeRadius: skillExplodeRadius,
+    };
+
+    this.playSkillVfxSequence(startX, startY, ang, skillVfx, false);
+    this.emitLocalPlayerVfx(ang, skillAttackSeq, skillVfx, startX, startY);
+
     this.log(`${skill.icon} [${skill.key}] ${skill.name} Lv.${skillLv}！`, color);
     this.emitHud();
+  }
+
+  private playSkillVfxSequence(
+    x: number,
+    y: number,
+    ang: number,
+    vfx: Extract<PlayerVfxPayload['vfx'], { kind: 'skill' }>,
+    spawnVisualProj: boolean
+  ): void {
+    const color = vfx.color;
+    const radius = vfx.radius;
+
+    if (vfx.pattern === 'spin_aoe') {
+      this.spawnRuneRing(x, y, color, 16, radius, 0.46, ang, 6.2);
+      this.spawnSlashArc(x, y, color, ang, 30, radius * 0.92, 4.6, 16, 0.34, 14);
+      this.spawnSlashArc(x, y, '#991b1b', ang + Math.PI, 24, radius * 0.78, 4.2, 12, 0.32, 14);
+      this.spawnBeam(x, y, color, 16, Math.min(44, radius * 0.36), 170, 0.34, ang);
+      this.addLightFlash(x, y, color, 3.6, 9.2, 0.34, 1.2);
+      this.spawnShardBurst(x, y, color, 20, 320);
+      this.burst(x, y, '#4c1d95', 10, 210);
+      this.scheduleVfx(0.11, () => {
+        this.spawnSlashArc(x, y, '#fef08a', ang + 1.8, 34, radius * 1.02, 4.8, 13, 0.28, -14);
+        this.ring(x, y, color, 18, radius * 1.05, 0.34);
+      });
+      this.scheduleVfx(0.22, () => {
+        this.spawnSlashArc(x, y, color, ang - 1.2, 28, radius * 0.96, 4.4, 14, 0.26, 14);
+        this.spawnShardBurst(x, y, '#fde047', 12, 250);
+      });
+    } else if (vfx.pattern === 'stun_slam') {
+      this.spawnRuneRing(x, y, color, 14, radius, 0.52, ang, -3.5);
+      this.ring(x, y, '#fbbf24', 10, radius * 0.65, 0.38);
+      this.spawnBolt(x, y, '#fde047', 22, 44, 240, 0.28, ang);
+      this.spawnDome(x, y, color, 14, radius * 0.72, 0.36);
+      this.addLightFlash(x, y, '#fde047', 4.2, 10.5, 0.36, 1.4);
+      this.spawnSlashArc(x, y, color, ang, 24, radius * 0.88, 2.7, 18, 0.28);
+      this.spawnShardBurst(x, y, color, 22, 310);
+      this.burst(x, y, '#7f1d1d', 12, 230);
+      this.scheduleVfx(0.1, () => {
+        this.ring(x, y, '#fde047', 14, radius * 1.04, 0.36);
+        this.spawnShardBurst(x, y, '#fbbf24', 10, 240);
+      });
+    } else if (vfx.pattern === 'dash_strike') {
+      const startX = x;
+      const startY = y;
+      const endX = vfx.endX ?? startX + Math.cos(ang) * 165;
+      const endY = vfx.endY ?? startY + Math.sin(ang) * 165;
+      this.spawnSlashArc(startX, startY, color, ang, 22, 74, 2.1, 14, 0.24);
+      this.addLightFlash(endX, endY, color, 3.2, 8.2, 0.28, 1.1);
+      const steps = 6;
+      for (let s = 0; s < steps; s++) {
+        const t = s / steps;
+        this.spawnAfterimage(
+          lerp(startX, endX, t),
+          lerp(startY, endY, t),
+          13,
+          ang,
+          vfx.classId,
+          0.32 - s * 0.02,
+          0.32
+        );
+      }
+      this.spawnSlashArc(endX, endY, color, ang, 26, 94, 2.5, 16, 0.28);
+      this.spawnRuneRing(endX, endY, color, 10, 88, 0.38, ang, 5.2);
+      this.spawnBolt(endX, endY, color, 18, 36, 210, 0.24, ang + 0.5);
+      this.spawnShardBurst(endX, endY, color, 18, 260, ang, 2.2);
+      this.scheduleVfx(0.09, () => {
+        const midX = (startX + endX) * 0.5;
+        const midY = (startY + endY) * 0.5;
+        this.spawnSlashArc(midX, midY, '#fef08a', ang, 18, 76, 1.4, 10, 0.2);
+        this.ring(endX, endY, '#fde047', 10, 96, 0.32);
+      });
+    } else if (vfx.pattern === 'cone_volley') {
+      const count = Math.max(3, vfx.projCount ?? 5);
+      const totalSpread = vfx.spread ?? 0.56;
+      const projSpeed = vfx.projSpeed ?? 630;
+      const projLife = vfx.projLife ?? 0.98;
+      const projRadius = vfx.projRadius ?? 7;
+      const projShape = vfx.projShape ?? (vfx.archetype === 'archer' ? 'trident' : 'crescent');
+      if (spawnVisualProj) {
+        for (let i = 0; i < count; i++) {
+          const offset = count === 1 ? 0 : -totalSpread / 2 + (totalSpread * i) / (count - 1);
+          const a = ang + offset;
+          this.spawnProjectile(
+            x + Math.cos(a) * 20,
+            y + Math.sin(a) * 20,
+            Math.cos(a) * projSpeed,
+            Math.sin(a) * projSpeed,
+            projRadius,
+            0,
+            projLife,
+            'player',
+            color,
+            {
+              pierce: 2,
+              shape: projShape,
+              isFire: vfx.isFire,
+              visualOnly: true,
+            }
+          );
+        }
+      }
+      this.spawnSlashArc(x, y, color, ang, 22, 68, totalSpread + 0.5, 10, 0.24);
+      this.spawnShardBurst(x + Math.cos(ang) * 22, y + Math.sin(ang) * 22, color, 14, 210, ang, totalSpread + 0.4);
+      this.addLightFlash(x + Math.cos(ang) * 24, y + Math.sin(ang) * 24, color, 2.8, 7.6, 0.22, 1.0);
+      this.scheduleVfx(0.09, () => {
+        this.ring(x + Math.cos(ang) * 24, y + Math.sin(ang) * 24, color, 8, 44, 0.26);
+        this.spawnShardBurst(x + Math.cos(ang) * 26, y + Math.sin(ang) * 26, '#fef08a', 8, 220, ang, totalSpread * 0.8);
+      });
+    } else if (vfx.pattern === 'heavy_projectile') {
+      const projSpeed = vfx.projSpeed ?? 560;
+      const projLife = vfx.projLife ?? 1.3;
+      const projRadius = vfx.projRadius ?? 12;
+      const projShape = vfx.projShape ?? (vfx.archetype === 'archer' ? 'trident' : 'crescent');
+      if (spawnVisualProj) {
+        this.spawnProjectile(
+          x + Math.cos(ang) * 24,
+          y + Math.sin(ang) * 24,
+          Math.cos(ang) * projSpeed,
+          Math.sin(ang) * projSpeed,
+          projRadius,
+          0,
+          projLife,
+          'player',
+          color,
+          {
+            explosive: vfx.explosive,
+            explodeRadius: vfx.explodeRadius ?? 88,
+            pierce: 2,
+            shape: projShape,
+            isFire: vfx.isFire,
+            visualOnly: true,
+          }
+        );
+      }
+      this.spawnRuneRing(x, y, color, 8, 56, 0.34, ang, 4.0);
+      this.spawnBeam(x + Math.cos(ang) * 18, y + Math.sin(ang) * 18, color, 14, 28, 120, 0.24, ang);
+      this.addLightFlash(x + Math.cos(ang) * 24, y + Math.sin(ang) * 24, color, 3.2, 8.2, 0.26, 1.1);
+      this.spawnShardBurst(x + Math.cos(ang) * 24, y + Math.sin(ang) * 24, color, 14, 220, ang, 1.1);
+      this.scheduleVfx(0.11, () => {
+        this.ring(x + Math.cos(ang) * 28, y + Math.sin(ang) * 28, '#fde047', 6, 48, 0.26);
+        this.spawnSlashArc(x, y, color, ang, 20, 62, 1.2, 8, 0.18);
+      });
+    } else if (vfx.pattern === 'aoe_blast') {
+      const castX = vfx.castX ?? x;
+      const castY = vfx.castY ?? y;
+      const castDist = Math.hypot(castX - x, castY - y);
+      if (castDist > 12) {
+        const castAng = Math.atan2(castY - y, castX - x);
+        for (let step = 1; step <= 4; step++) {
+          const t = step / 5;
+          this.burst(x + Math.cos(castAng) * castDist * t, y + Math.sin(castAng) * castDist * t, color, 4, 90);
+        }
+        this.spawnSlashArc(x, y, color, castAng, 22, Math.min(96, castDist * 0.5), 0.9, 10, 0.22);
+      }
+      this.spawnRuneRing(castX, castY, color, 14, radius, 0.56, ang, 4.4);
+      this.ring(castX, castY, '#4c1d95', 10, radius * 0.72, 0.42);
+      this.spawnBolt(castX, castY, color, 26, 52, 300, 0.32, ang);
+      this.spawnBeam(castX, castY, '#fef08a', 20, Math.min(58, radius * 0.5), 250, 0.42, ang + 0.6);
+      this.spawnDome(castX, castY, color, 16, radius * 0.85, 0.42);
+      this.addLightFlash(castX, castY, color, 4.6, 12.0, 0.42, 1.6);
+      this.spawnShardBurst(castX, castY, color, 24, 310);
+      this.burst(castX, castY, color, 14, 240);
+      this.scheduleVfx(0.11, () => {
+        this.ring(castX, castY, '#fde047', 12, radius * 0.95, 0.36);
+        this.spawnShardBurst(castX, castY, color, 14, 260);
+      });
+      this.scheduleVfx(0.22, () => {
+        this.spawnRuneRing(castX, castY, '#fef08a', radius * 0.45, radius * 1.08, 0.32, ang + 0.8, -5.0);
+        this.spawnBolt(castX, castY, '#fde047', 16, 36, 260, 0.24, ang + 1.4);
+      });
+    } else if (vfx.pattern === 'heal_pulse') {
+      this.spawnRuneRing(x, y, '#4ade80', 12, radius, 0.56, ang, 3.2);
+      this.ring(x, y, '#fde047', 10, radius * 0.68, 0.44);
+      this.spawnBeam(x, y, '#86efac', 22, 48, 220, 0.52, ang);
+      this.addLightFlash(x, y, '#4ade80', 3.4, 9.6, 0.44, 1.4);
+      this.spawnShardBurst(x, y, color, 18, 220);
+      this.scheduleVfx(0.13, () => {
+        this.ring(x, y, '#86efac', 14, radius * 1.05, 0.38);
+        this.spawnShardBurst(x, y, '#fde047', 10, 170);
+      });
+    } else if (vfx.pattern === 'shield_fortify') {
+      this.spawnRuneRing(x, y, '#93c5fd', 12, radius, 0.54, ang, -3.6);
+      this.ring(x, y, '#f59e0b', 16, radius * 0.72, 0.4);
+      this.spawnDome(x, y, '#38bdf8', 18, Math.max(54, radius * 0.78), 0.56);
+      this.addLightFlash(x, y, '#38bdf8', 3.4, 9.4, 0.4, 1.3);
+      this.spawnShardBurst(x, y, color, 18, 230);
+      this.scheduleVfx(0.12, () => {
+        this.spawnRuneRing(x, y, '#38bdf8', radius * 0.65, 28, 0.34, ang + 1.2, 4.8);
+        this.ring(x, y, '#bae6fd', 10, radius * 0.88, 0.3);
+      });
+    } else if (vfx.pattern === 'vortex_pull') {
+      this.spawnRuneRing(x, y, color, radius, 22, 0.55, ang, -6.5);
+      this.ring(x, y, '#7e22ce', radius * 0.7, 16, 0.46);
+      this.spawnBeam(x, y, '#c084fc', 24, 10, 230, 0.48, ang);
+      this.spawnDome(x, y, '#a855f7', radius * 0.78, 16, 0.44);
+      this.addLightFlash(x, y, '#c084fc', 3.8, 10.5, 0.44, 1.3);
+      this.spawnShardBurst(x, y, color, 22, 260);
+      this.scheduleVfx(0.12, () => {
+        this.burst(x, y, '#e879f9', 16, 220);
+        this.ring(x, y, '#c084fc', 12, radius * 0.92, 0.34);
+      });
+    }
   }
 
   private useDash(source: 'mouse' | 'virtual' = 'mouse'): void {
@@ -4276,7 +5368,18 @@ export class GameEngine {
     p.dashVy = Math.sin(ang) * dashSpeed;
     p.cloak = 1;
 
-    this.burst(p.x, p.y, CLASS_DEFS[p.classId].accentColor, 10, 140);
+    const endX = p.x + p.dashVx * 0.18;
+    const endY = p.y + p.dashVy * 0.18;
+    const color = CLASS_DEFS[p.classId].accentColor;
+    this.burst(p.x, p.y, color, 10, 140);
+    this.emitLocalPlayerVfx(ang, undefined, {
+      kind: 'dash',
+      classId: p.classId,
+      color,
+      endX: Math.round(endX * 10) / 10,
+      endY: Math.round(endY * 10) / 10,
+      dashTime: 0.18,
+    });
     sfx.dash();
     this.emitHud();
   }
@@ -4291,9 +5394,29 @@ export class GameEngine {
     this.floatText(p.x, p.y - 32, '+' + heal, '#4ade80', 19);
     this.burst(p.x, p.y, '#4ade80', 16, 170);
     this.ring(p.x, p.y, '#4ade80', 6, 60, 0.5);
+    this.emitLocalPlayerVfx(p.facingAng, undefined, { kind: 'potion', healHp: heal });
     sfx.potion();
     this.log('🧪 使用药水，恢复 ' + heal + ' 生命', '#4ade80');
     this.emitHud();
+  }
+
+  private emitLocalPlayerVfx(
+    ang: number,
+    attackSeq: number | undefined,
+    vfx: PlayerVfxPayload['vfx'],
+    x = this.player.x,
+    y = this.player.y
+  ): void {
+    if (!this.started || this.playMode !== 'online' || !peerRoomClient.isConnected()) return;
+    peerRoomClient.sendPlayerVfx({
+      mapKey: this.getCurrentMapKey(),
+      seq: ++this.localVfxSeq,
+      attackSeq,
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      ang: Math.round(ang * 1000) / 1000,
+      vfx,
+    });
   }
 
   private spawnMob(): void {
@@ -5333,6 +6456,41 @@ export class GameEngine {
       }
 
       if (pr.team === 'player') {
+        if (pr.visualOnly) {
+          let visualHitTarget: MobEntity | BossEntity | null = null;
+          for (let j = this.mobs.length - 1; j >= 0; j--) {
+            const m = this.mobs[j];
+            if (!m || pr.hitSet?.has(m)) continue;
+            if (Math.hypot(m.x - pr.x, m.y - pr.y) < m.r + pr.r) {
+              pr.hitSet?.add(m);
+              visualHitTarget = m;
+              break;
+            }
+          }
+          if (!visualHitTarget && this.boss && !pr.hitSet?.has(this.boss) && Math.hypot(this.boss.x - pr.x, this.boss.y - pr.y) < this.boss.r + pr.r) {
+            pr.hitSet?.add(this.boss);
+            visualHitTarget = this.boss;
+          }
+          if (visualHitTarget) {
+            if (pr.explosive) {
+              const expR = pr.explodeRadius && pr.explodeRadius > 0 ? pr.explodeRadius : 88;
+              this.burst(pr.x, pr.y, pr.color, 18, 240);
+              this.ring(pr.x, pr.y, pr.color, 6, expR, 0.36);
+              this.spawnDome(pr.x, pr.y, pr.color, 12, expR * 0.78, 0.36);
+              this.spawnBeam(pr.x, pr.y, '#fde047', 16, 36, 170, 0.28);
+              this.addLightFlash(pr.x, pr.y, pr.color, 3.8, 10.2, 0.32, 1.3);
+            } else {
+              this.burst(pr.x, pr.y, pr.color, 10, 160);
+              this.ring(pr.x, pr.y, pr.color, 4, 32, 0.24);
+            }
+            if (pr.pierce && pr.pierce > 0) {
+              pr.pierce--;
+            } else {
+              this.releaseProjectileAt(i);
+            }
+          }
+          continue;
+        }
         const effCrit = this.getEffectiveCritChance();
         const projDmgBase = pr.dmg * (pr.isFire ? this.weather.fireDmgMult : 1);
         let hitTarget: MobEntity | BossEntity | null = null;
@@ -5380,18 +6538,23 @@ export class GameEngine {
 
         if (hitTarget) {
           if (pr.explosive) {
+            const expR = pr.explodeRadius && pr.explodeRadius > 0 ? pr.explodeRadius : 88;
+            const splashFactor = expR >= 130 ? 0.85 : 0.65;
             this.burst(pr.x, pr.y, pr.color, 22, 260);
-            this.ring(pr.x, pr.y, pr.color, 6, 85, 0.35);
+            this.ring(pr.x, pr.y, pr.color, 6, expR, 0.38);
+            this.spawnDome(pr.x, pr.y, pr.color, 12, expR * 0.82, 0.38);
+            this.spawnBeam(pr.x, pr.y, '#fde047', 18, 42, 190, 0.3);
+            this.addLightFlash(pr.x, pr.y, pr.color, 4.2, 11.0, 0.34, 1.35);
             this.camShake = Math.max(this.camShake, 5);
             for (let k = this.mobs.length - 1; k >= 0; k--) {
               if (this.worldResetSeq !== startSeq) break;
               if (k >= this.mobs.length) continue;
               const m = this.mobs[k];
               if (!m || m === hitTarget) continue;
-              if (Math.hypot(m.x - pr.x, m.y - pr.y) < 88 + m.r) {
+              if (Math.hypot(m.x - pr.x, m.y - pr.y) < expR + m.r) {
                 if (pr.freezeSec) m.freezeTimer = Math.max(m.freezeTimer, pr.freezeSec);
                 if (pr.stunSec) m.stunTimer = Math.max(m.stunTimer, pr.stunSec);
-                const { dmg, crit } = rollDamage(projDmgBase * 0.65, effCrit, false, Math.random, p.critDmgMult, p.critDisabled);
+                const { dmg, crit } = rollDamage(projDmgBase * splashFactor, effCrit, false, Math.random, p.critDmgMult, p.critDisabled);
                 this.damageMob(m, dmg, crit, pr.x, pr.y, 190, {
                   freezeSec: pr.freezeSec,
                   stunSec: pr.stunSec,
@@ -5456,10 +6619,15 @@ export class GameEngine {
         m.y - m.r - 6,
         (crit ? '暴击 ' : '') + dmg,
         crit ? '#fbbf24' : '#fff',
-        crit ? 21 : 15
+        crit ? 21 : 15,
+        { isDamage: true }
       );
-      this.burst(m.x, m.y, m.color, crit ? 9 : 4, 140);
+      this.burst(m.x, m.y, m.color, crit ? 10 : 4, crit ? 165 : 140);
       if (crit) {
+        const shakeMult = this.prefersReducedMotion ? 0.3 : 1;
+        this.camShake = Math.max(this.camShake, 5.2 * shakeMult);
+        this.spawnShardBurst(m.x, m.y, m.color, 9, 255, ka, 1.35);
+        this.spawnShardBurst(m.x, m.y, '#fde047', 5, 290, ka, 0.95);
         sfx.crit();
         this.hitstop = Math.max(this.hitstop, 0.032);
       } else {
@@ -5495,10 +6663,39 @@ export class GameEngine {
         m.x + rand(-8, 8),
         m.y - m.r - 6,
         (crit ? '暴击 ' : '') + dmg,
-        crit ? '#fbbf24' : '#e2e8f0',
-        crit ? 18 : 13
+        crit ? '#fbbf24' : '#7dd3fc',
+        crit ? 19 : 14,
+        { isDamage: true }
       );
-      this.burst(m.x, m.y, m.color, 4, 110);
+      this.burst(m.x, m.y, m.color, crit ? 7 : 4, crit ? 140 : 110);
+      if (crit) {
+        this.spawnShardBurst(m.x, m.y, m.color, 5, 195, ka, 1.2);
+      }
+    }
+    if (this.playMode === 'online' && peerRoomClient.isConnected() && m.netId) {
+      const selfId = peerRoomClient.getSelfId() || this.playerUid;
+      const attackerId = opts?.attackerId || selfId;
+      const eventId = `ed_${selfId.slice(-5)}_${this.damageEventSeq++}`;
+      this.processedDamageEventIds.add(eventId);
+      if (this.processedDamageEventIds.size > 500) {
+        const first = this.processedDamageEventIds.values().next().value;
+        if (first) this.processedDamageEventIds.delete(first);
+      }
+      peerRoomClient.sendEntityDamage({
+        eventId,
+        mapKey: this.getCurrentMapKey(),
+        targetKind: 'mob',
+        targetId: m.netId,
+        attackerId,
+        attackerName: opts?.attackerName || this.playerName,
+        dmg,
+        crit,
+        x: Math.round(m.x * 10) / 10,
+        y: Math.round((m.y - m.r - 6) * 10) / 10,
+        fromX: Math.round(fromX * 10) / 10,
+        fromY: Math.round(fromY * 10) / 10,
+        color: m.color,
+      });
     }
     if (m.hp <= 0) {
       this.killMob(m, { killerId: opts?.attackerId, killerName: opts?.attackerName });
@@ -5591,8 +6788,18 @@ export class GameEngine {
     const inParty = this.playMode === 'online' && Boolean(this.party && this.party.members.length > 1);
 
     this.releaseMobAt(i);
+    const affixColor = wasElite && affix ? ELITE_AFFIX_DEFS[affix].color : '#fef08a';
     this.burst(mx, my, mColor, wasElite ? 28 : 20, wasElite ? 280 : 240);
+    this.spawnShardBurst(mx, my, mColor, wasElite ? 20 : 12, wasElite ? 320 : 250);
+    this.spawnShardBurst(mx, my, affixColor, wasElite ? 10 : 5, wasElite ? 270 : 200);
     this.ring(mx, my, wasElite && affix ? ELITE_AFFIX_DEFS[affix].color : mColor, 4, wasElite ? 60 : 40, 0.4);
+    if (killerIsSelf || Math.hypot(mx - this.player.x, my - this.player.y) < 420) {
+      const shakeMult = this.prefersReducedMotion ? 0.3 : 1;
+      this.camShake = Math.max(this.camShake, (wasElite ? 10.5 : 6.2) * shakeMult);
+      if (killerIsSelf) {
+        this.hitstop = Math.max(this.hitstop, wasElite ? 0.045 : 0.022);
+      }
+    }
     this.floatText(mx, my - 18, '+' + mExp + ' EXP', '#a5f3fc', 14);
     if (killerIsSelf) {
       this.player.kills++;
@@ -5743,12 +6950,15 @@ export class GameEngine {
       this.registerComboHit(b.x, b.y, crit);
     }
 
+    let absorbed = 0;
+    let shieldBroke = false;
     let hpDmg = dmg;
     if (b.shieldHp > 0) {
-      const absorbed = Math.min(b.shieldHp, dmg);
+      absorbed = Math.min(b.shieldHp, dmg);
       b.shieldHp -= absorbed;
       hpDmg = dmg - absorbed;
       if (b.shieldHp <= 0) {
+        shieldBroke = true;
         b.shieldTimer = 0;
         b.reflectRatio = 0;
         this.floatText(b.x, b.y - b.r - 18, '破盾!', '#38bdf8', 16);
@@ -5770,10 +6980,15 @@ export class GameEngine {
         b.y - b.r - 10,
         (crit ? '暴击 ' : '') + dmg + (b.shieldHp > 0 ? ' (盾)' : ''),
         crit ? '#fbbf24' : '#fff',
-        crit ? 22 : 16
+        crit ? 22 : 16,
+        { isDamage: true }
       );
-      this.burst(b.x, b.y, '#fda4af', crit ? 10 : 5, 150);
+      this.burst(b.x, b.y, '#fda4af', crit ? 12 : 5, crit ? 180 : 150);
       if (crit) {
+        const shakeMult = this.prefersReducedMotion ? 0.3 : 1;
+        this.camShake = Math.max(this.camShake, 6.8 * shakeMult);
+        this.spawnShardBurst(b.x, b.y, '#fda4af', 11, 285, ka, 1.45);
+        this.spawnShardBurst(b.x, b.y, '#fde047', 6, 325, ka, 1.0);
         sfx.crit();
         this.hitstop = Math.max(this.hitstop, 0.035);
       } else {
@@ -5807,10 +7022,42 @@ export class GameEngine {
         b.x + rand(-14, 14),
         b.y - b.r - 10,
         (crit ? '暴击 ' : '') + dmg + (b.shieldHp > 0 ? ' (盾)' : ''),
-        crit ? '#fbbf24' : '#e2e8f0',
-        crit ? 19 : 14
+        crit ? '#fbbf24' : '#7dd3fc',
+        crit ? 20 : 15,
+        { isDamage: true }
       );
-      this.burst(b.x, b.y, '#fda4af', 5, 120);
+      this.burst(b.x, b.y, '#fda4af', crit ? 8 : 5, crit ? 145 : 120);
+      if (crit) {
+        this.spawnShardBurst(b.x, b.y, '#fda4af', 6, 210, ka, 1.25);
+      }
+    }
+    if (this.playMode === 'online' && peerRoomClient.isConnected()) {
+      const selfId = peerRoomClient.getSelfId() || this.playerUid;
+      const attackerId = opts?.attackerId || selfId;
+      const eventId = `ed_${selfId.slice(-5)}_${this.damageEventSeq++}`;
+      this.processedDamageEventIds.add(eventId);
+      if (this.processedDamageEventIds.size > 500) {
+        const first = this.processedDamageEventIds.values().next().value;
+        if (first) this.processedDamageEventIds.delete(first);
+      }
+      peerRoomClient.sendEntityDamage({
+        eventId,
+        mapKey: this.getCurrentMapKey(),
+        targetKind: 'boss',
+        targetId: b.netId || b.fixedBossId || 'boss',
+        attackerId,
+        attackerName: opts?.attackerName || this.playerName,
+        dmg,
+        crit,
+        absorbed,
+        shieldBroke,
+        shieldRemaining: Math.max(0, Math.round(b.shieldHp)),
+        x: Math.round(b.x * 10) / 10,
+        y: Math.round((b.y - b.r - 10) * 10) / 10,
+        fromX: Math.round(fromX * 10) / 10,
+        fromY: Math.round(fromY * 10) / 10,
+        color: '#fda4af',
+      });
     }
     if (b.hp <= 0) {
       this.killBoss({ killerId: opts?.attackerId, killerName: opts?.attackerName });
@@ -5845,8 +7092,11 @@ export class GameEngine {
     this.hitstop = 0.06;
 
     this.burst(b.x, b.y, '#fda4af', 60, 420);
+    this.spawnShardBurst(b.x, b.y, '#fda4af', 24, 420);
+    this.spawnShardBurst(b.x, b.y, '#fbbf24', 16, 380);
     this.ring(b.x, b.y, '#fbbf24', 20, 280, 0.9);
-    this.camShake = 22;
+    this.ring(b.x, b.y, '#fffbeb', 10, 180, 0.55);
+    this.camShake = 22 * (this.prefersReducedMotion ? 0.35 : 1);
     sfx.lvl();
 
     const scaledFloorGold = floorDef ? Math.round(floorDef.rewardGold * partyDiff.rewardMult) : 0;
@@ -5877,10 +7127,31 @@ export class GameEngine {
       });
     }
 
+    const sourceWorldId: WorldId =
+      inDungeon || this.worldId === 'dungeon' ? 'dungeon' : this.worldId;
     if (killerIsSelf || inParty) {
       if (this.activeQuest) {
-        const next = advanceQuestProgress(this.activeQuest, 'kill_boss', 1, this.breakthroughTier, this.worldId);
-        if (next && next.completed && !this.activeQuest.completed) {
+        const isBreakthroughQuest = Boolean(
+          this.activeQuest.isBreakthrough ||
+            findQuestDefById(this.activeQuest.questId, this.breakthroughTier, this.worldId)
+              ?.isBreakthrough
+        );
+        const blockedDungeonBreakthrough =
+          sourceWorldId === 'dungeon' && !this.activeQuest.completed && isBreakthroughQuest;
+        const next = advanceQuestProgress(
+          this.activeQuest,
+          'kill_boss',
+          1,
+          this.breakthroughTier,
+          this.worldId,
+          { sourceWorldId }
+        );
+        if (blockedDungeonBreakthrough && next === this.activeQuest) {
+          this.log(
+            '⚠️ 试炼之塔首领不计入破境试炼，请前往晨曦大陆、幻光王城或烈焰深渊野外祭坛讨伐世界 BOSS！',
+            '#fbbf24'
+          );
+        } else if (next && next.completed && !this.activeQuest.completed) {
           this.log(
             next.isBreakthrough
               ? '⚡ 破境试炼目标已达成！请向当前世界长老交付突破任务！'
@@ -6008,7 +7279,7 @@ export class GameEngine {
     p.hp -= real;
     p.invuln = 0.45;
     p.hurtFlash = 0.35;
-    this.floatText(p.x, p.y - 26, '-' + real, '#fca5a5', 16);
+    this.floatText(p.x, p.y - 26, '-' + real, '#fca5a5', 16, { isDamage: true });
     this.burst(p.x, p.y, '#ef4444', 7, 130);
     this.camShake = Math.max(this.camShake, 5);
     this.callbacks.onHitFlash('rgba(220,38,38,.55)', 0.45);
@@ -6167,18 +7438,44 @@ export class GameEngine {
     }
     if (!this.activeQuest || this.activeQuest.completed) return;
 
+    const isBreakthroughQuest = Boolean(
+      this.activeQuest.isBreakthrough ||
+        findQuestDefById(this.activeQuest.questId, this.breakthroughTier, this.worldId)
+          ?.isBreakthrough
+    );
+    const blockedDungeonBreakthrough =
+      pkt.worldId === 'dungeon' && pkt.eventType === 'kill_boss' && isBreakthroughQuest;
+
     const next = advanceQuestProgress(
       this.activeQuest,
       pkt.eventType,
       Math.max(1, pkt.amount || 1),
       this.breakthroughTier,
-      this.worldId
+      this.worldId,
+      { sourceWorldId: pkt.worldId }
     );
-    if (!next || next.progress === this.activeQuest.progress) return;
+    if (blockedDungeonBreakthrough) {
+      this.log(
+        `⚠️ 队友【${pkt.fromName}】击败了试炼之塔首领，试炼之塔首领不计入破境试炼，请前往各大世界野外祭坛讨伐 BOSS！`,
+        '#fbbf24'
+      );
+      return;
+    }
+    if (
+      !next ||
+      (next.progress === this.activeQuest.progress &&
+        (next.altProgress ?? 0) === (this.activeQuest.altProgress ?? 0))
+    ) {
+      return;
+    }
 
     const def = findQuestDefById(next.questId, this.breakthroughTier, this.worldId);
     const label = def?.title ?? '当前任务';
-    const progressText = def ? `(${next.progress}/${def.target})` : '';
+    const progressText = def
+      ? def.altTarget
+        ? `(BOSS ${next.progress}/${def.target} · 小怪 ${next.altProgress ?? 0}/${def.altTarget})`
+        : `(${next.progress}/${def.target})`
+      : '';
     this.activeQuest = next;
 
     if (next.completed) {
@@ -6297,6 +7594,8 @@ export class GameEngine {
 
   public syncOnlineWorldStateAfterRoomJoin(): void {
     if (!this.started || this.playMode !== 'online' || !peerRoomClient.isConnected()) return;
+    this.lastVfxSeqByPlayer.clear();
+    this.processedDamageEventIds.clear();
     peerRoomClient.sendLocalState(this.getRoomPlayerPayload());
     const isAuth = this.isMapEntityAuthority();
     this.wasMapAuthority = isAuth;
@@ -6653,6 +7952,211 @@ export class GameEngine {
     }
   }
 
+  public receiveEntityDamage(pkt: EntityDamagePayload): void {
+    if (!this.started || this.playMode !== 'online') return;
+    if (this.processedDamageEventIds.has(pkt.eventId)) return;
+    this.processedDamageEventIds.add(pkt.eventId);
+    if (this.processedDamageEventIds.size > 500) {
+      const first = this.processedDamageEventIds.values().next().value;
+      if (first) this.processedDamageEventIds.delete(first);
+    }
+    if (pkt.mapKey !== this.getCurrentMapKey()) return;
+    if (this.isMapEntityAuthority()) return;
+    const selfId = peerRoomClient.getSelfId() || this.playerUid;
+    if (!pkt.attackerId || pkt.attackerId === selfId) return;
+
+    let tx = pkt.x;
+    let ty = pkt.y;
+    let burstColor = pkt.color || '#cbd5e1';
+    if (pkt.targetKind === 'mob') {
+      const m = this.mobs.find((it) => it.netId === pkt.targetId);
+      if (m) {
+        m.hitFlash = Math.max(m.hitFlash, 0.14);
+        m.hpBarTimer = Math.max(m.hpBarTimer, 2.2);
+        tx = m.x;
+        ty = m.y - m.r - 6;
+        burstColor = m.color;
+      }
+    } else if (pkt.targetKind === 'boss' && this.boss) {
+      if (
+        this.boss.netId === pkt.targetId ||
+        this.boss.fixedBossId === pkt.targetId ||
+        pkt.targetId === 'boss'
+      ) {
+        this.boss.hitFlash = Math.max(this.boss.hitFlash, 0.14);
+        tx = this.boss.x;
+        ty = this.boss.y - this.boss.r - 10;
+        burstColor = '#fda4af';
+      }
+    }
+
+    if (pkt.shieldBroke) {
+      this.floatText(tx, ty - 12, '破盾!', '#38bdf8', 16);
+    }
+    const hasShield = (pkt.shieldRemaining ?? 0) > 0;
+    const label = `${pkt.crit ? '暴击 ' : ''}${pkt.dmg}${hasShield ? ' (盾)' : ''}`;
+    this.floatText(
+      tx + rand(-10, 10),
+      ty,
+      label,
+      pkt.crit ? '#fbbf24' : '#7dd3fc',
+      pkt.crit ? 19 : 14,
+      { isDamage: true }
+    );
+    this.burst(tx, ty + 10, burstColor, pkt.crit ? 8 : 4, pkt.crit ? 145 : 120);
+    if (pkt.crit) {
+      const ka =
+        pkt.fromX !== undefined && pkt.fromY !== undefined
+          ? Math.atan2(ty + 10 - pkt.fromY, tx - pkt.fromX)
+          : undefined;
+      this.spawnShardBurst(tx, ty + 10, burstColor, 6, 200, ka, 1.3);
+    }
+  }
+
+  public receivePlayerVfx(pkt: PlayerVfxPayload): void {
+    if (!this.started || this.playMode !== 'online') return;
+    if (pkt.mapKey !== this.getCurrentMapKey()) return;
+    const selfId = peerRoomClient.getSelfId() || this.playerUid;
+    if (!pkt.fromId || pkt.fromId === selfId) return;
+
+    const prevSeq = this.lastVfxSeqByPlayer.get(pkt.fromId) ?? 0;
+    if (pkt.seq <= prevSeq) return;
+    this.lastVfxSeqByPlayer.set(pkt.fromId, pkt.seq);
+
+    const rp = this.remotePlayers.find((r) => r.uid === pkt.fromId);
+    const x = rp ? rp.x : pkt.x;
+    const y = rp ? rp.y : pkt.y;
+    const ang = pkt.ang;
+
+    if (rp) {
+      rp.facingAng = ang;
+      rp.targetFacingAng = ang;
+    }
+
+    const vfx = pkt.vfx;
+    if (vfx.kind === 'basic') {
+      if (rp) {
+        const nextSwingTotal = clamp(vfx.swingTotal || 0.22, 0.12, 0.32);
+        const alreadyTriggeredFromState =
+          typeof pkt.attackSeq === 'number' &&
+          rp.lastAttackSeq !== undefined &&
+          rp.lastAttackSeq >= pkt.attackSeq &&
+          rp.swing > 0.05;
+        if (!alreadyTriggeredFromState) {
+          rp.swingTotal = nextSwingTotal;
+          rp.swing = nextSwingTotal;
+        }
+        rp.swingKind = 'basic';
+        rp.cloak = 1;
+        if (typeof vfx.comboStep === 'number' && Number.isFinite(vfx.comboStep)) {
+          rp.comboStep = vfx.comboStep;
+        }
+        if (vfx.swingDir === 1 || vfx.swingDir === -1) {
+          rp.swingDir = vfx.swingDir;
+        } else {
+          rp.swingDir = rp.swingDir === -1 ? 1 : -1;
+        }
+        if (typeof pkt.attackSeq === 'number' && Number.isFinite(pkt.attackSeq)) {
+          rp.lastAttackSeq = Math.max(rp.lastAttackSeq ?? 0, pkt.attackSeq);
+        }
+      }
+
+      if (vfx.proj) {
+        const offset = vfx.proj.spawnOffset ?? 20;
+        this.spawnProjectile(
+          x + Math.cos(ang) * offset,
+          y + Math.sin(ang) * offset,
+          Math.cos(ang) * vfx.proj.speed,
+          Math.sin(ang) * vfx.proj.speed,
+          vfx.proj.r,
+          0,
+          vfx.proj.life,
+          'player',
+          vfx.color,
+          {
+            shape: vfx.proj.shape ?? 'orb',
+            isFire: vfx.proj.isFire,
+            visualOnly: true,
+          }
+        );
+      }
+
+      this.playBasicComboVfx(x, y, ang, vfx);
+      return;
+    }
+
+    if (vfx.kind === 'dash') {
+      if (rp) {
+        rp.dashTime = vfx.dashTime ?? 0.18;
+        rp.cloak = 1;
+        rp.invuln = Math.max(rp.invuln ?? 0, 0.28);
+        if (typeof vfx.endX === 'number' && typeof vfx.endY === 'number') {
+          rp.targetX = vfx.endX;
+          rp.targetY = vfx.endY;
+        }
+      }
+      const endX = vfx.endX ?? x + Math.cos(ang) * 90;
+      const endY = vfx.endY ?? y + Math.sin(ang) * 90;
+      this.burst(x, y, vfx.color, 10, 140);
+      for (let s = 0; s < 4; s++) {
+        const t = s / 4;
+        this.spawnAfterimage(
+          lerp(x, endX, t),
+          lerp(y, endY, t),
+          13,
+          ang,
+          vfx.classId,
+          0.24 - s * 0.04,
+          0.24
+        );
+      }
+      return;
+    }
+
+    if (vfx.kind === 'potion') {
+      this.burst(x, y, '#4ade80', 16, 170);
+      this.ring(x, y, '#4ade80', 6, 60, 0.5);
+      if (vfx.healHp && vfx.healHp > 0) {
+        this.floatText(x, y - 32, '+' + vfx.healHp, '#4ade80', 16);
+      }
+      return;
+    }
+
+    // Skill VFX (complete multi-beat sequence + remote caster pose sync)
+    if (rp) {
+      rp.swingTotal = vfx.swingTotal ?? (vfx.pattern === 'spin_aoe' ? 0.42 : 0.34);
+      rp.swing = rp.swingTotal;
+      rp.swingKind = 'skill';
+      if (vfx.swingDir === 1 || vfx.swingDir === -1) {
+        rp.swingDir = vfx.swingDir;
+      } else {
+        rp.swingDir = rp.swingDir === -1 ? 1 : -1;
+      }
+      rp.cloak = 1;
+      if (typeof pkt.attackSeq === 'number' && Number.isFinite(pkt.attackSeq)) {
+        rp.lastAttackSeq = Math.max(rp.lastAttackSeq ?? 0, pkt.attackSeq);
+      }
+      if (vfx.pattern === 'dash_strike' && typeof vfx.endX === 'number' && typeof vfx.endY === 'number') {
+        rp.targetX = vfx.endX;
+        rp.targetY = vfx.endY;
+        rp.dashTime = 0.22;
+        rp.invuln = Math.max(rp.invuln ?? 0, 0.42);
+      }
+      if (vfx.shieldHp && vfx.shieldHp > 0) {
+        rp.shieldHp = Math.max(rp.shieldHp ?? 0, vfx.shieldHp);
+        rp.shieldTimer = Math.max(rp.shieldTimer ?? 0, 6.5);
+      }
+    }
+
+    if (vfx.pattern === 'heal_pulse' && vfx.healHp && vfx.healHp > 0) {
+      this.floatText(x, y - 34, `+${vfx.healHp} 圣愈`, '#4ade80', 16);
+    } else if (vfx.pattern === 'shield_fortify' && vfx.shieldHp && vfx.shieldHp > 0) {
+      this.floatText(x, y - 34, `护盾 +${vfx.shieldHp}`, '#93c5fd', 15);
+    }
+
+    this.playSkillVfxSequence(vfx.pattern === 'dash_strike' ? pkt.x : x, vfx.pattern === 'dash_strike' ? pkt.y : y, ang, vfx, true);
+  }
+
   public receiveWorldKill(kill: WorldKillPayload): void {
     if (!this.started || this.playMode !== 'online') return;
     if (this.processedKillEventIds.has(kill.eventId)) return;
@@ -6674,7 +8178,11 @@ export class GameEngine {
       if (idx >= 0) {
         this.releaseMobAt(idx);
       }
+      const affixColor =
+        kill.isElite && kill.eliteAffix ? ELITE_AFFIX_DEFS[kill.eliteAffix].color : '#fef08a';
       this.burst(kill.x, kill.y, kill.color, kill.isElite ? 28 : 20, kill.isElite ? 280 : 240);
+      this.spawnShardBurst(kill.x, kill.y, kill.color, kill.isElite ? 20 : 12, kill.isElite ? 320 : 250);
+      this.spawnShardBurst(kill.x, kill.y, affixColor, kill.isElite ? 10 : 5, kill.isElite ? 270 : 200);
       this.ring(
         kill.x,
         kill.y,
@@ -6683,6 +8191,10 @@ export class GameEngine {
         kill.isElite ? 60 : 40,
         0.4
       );
+      if (isKiller || Math.hypot(kill.x - this.player.x, kill.y - this.player.y) < 420) {
+        const shakeMult = this.prefersReducedMotion ? 0.3 : 1;
+        this.camShake = Math.max(this.camShake, (kill.isElite ? 10.5 : 6.2) * shakeMult);
+      }
       if (isKiller) {
         this.player.kills++;
         if (this.player.lifeOnKill > 0 && this.player.hp < this.player.maxHp) {
@@ -6715,8 +8227,11 @@ export class GameEngine {
       this.fixedBossCooldowns[kill.fixedBossId] = 45;
     }
     this.burst(kill.x, kill.y, '#fda4af', 60, 420);
+    this.spawnShardBurst(kill.x, kill.y, '#fda4af', 24, 420);
+    this.spawnShardBurst(kill.x, kill.y, '#fbbf24', 16, 380);
     this.ring(kill.x, kill.y, '#fbbf24', 20, 280, 0.9);
-    this.camShake = Math.max(this.camShake, 18);
+    this.ring(kill.x, kill.y, '#fffbeb', 10, 180, 0.55);
+    this.camShake = Math.max(this.camShake, 18 * (this.prefersReducedMotion ? 0.35 : 1));
     sfx.lvl();
 
     const inDungeon = this.worldId === 'dungeon' && this.currentDungeonFloor !== null;
@@ -6753,13 +8268,36 @@ export class GameEngine {
       }
     }
 
+    const sourceWorldId: WorldId =
+      inDungeon || Boolean(kill.dungeonFloor) || this.worldId === 'dungeon'
+        ? 'dungeon'
+        : this.worldId;
     if (isKiller && !inParty) {
       if (kill.rewardExp && kill.rewardExp > 0) {
         this.gainExp(kill.rewardExp);
       }
       if (this.activeQuest) {
-        const next = advanceQuestProgress(this.activeQuest, 'kill_boss', 1, this.breakthroughTier, this.worldId);
-        if (next && next.completed && !this.activeQuest.completed) {
+        const isBreakthroughQuest = Boolean(
+          this.activeQuest.isBreakthrough ||
+            findQuestDefById(this.activeQuest.questId, this.breakthroughTier, this.worldId)
+              ?.isBreakthrough
+        );
+        const blockedDungeonBreakthrough =
+          sourceWorldId === 'dungeon' && !this.activeQuest.completed && isBreakthroughQuest;
+        const next = advanceQuestProgress(
+          this.activeQuest,
+          'kill_boss',
+          1,
+          this.breakthroughTier,
+          this.worldId,
+          { sourceWorldId }
+        );
+        if (blockedDungeonBreakthrough && next === this.activeQuest) {
+          this.log(
+            '⚠️ 试炼之塔首领不计入破境试炼，请前往晨曦大陆、幻光王城或烈焰深渊野外祭坛讨伐世界 BOSS！',
+            '#fbbf24'
+          );
+        } else if (next && next.completed && !this.activeQuest.completed) {
           this.log(
             next.isBreakthrough
               ? '⚡ 破境试炼目标已达成！请向当前世界长老交付突破任务！'
@@ -6944,17 +8482,74 @@ export class GameEngine {
     this.emitHud();
   }
 
-  private render(): void {
+  private render(renderDt = this.lastRenderDt): void {
     const timeOfDay = getTimeOfDay(this.gameTime);
+    const quality = getRenderQualityBudget(this.account.settings);
+    const sun = computeSunLightingState(timeOfDay.cycleProgress, this.worldId);
+    const weatherVisuals = computeEffectiveWeatherVisuals(this.weatherSystem, sun);
     const levelCap = getBreakthroughCap(this.breakthroughTier);
     const forceFull = this.forceFullRedraw;
     this.forceFullRedraw = false;
+    const camShake = this.account.settings?.screenShake === false ? 0 : this.camShake;
+
+    if (this.threeStage?.isReady()) {
+      this.threeStage.updateAndRender({
+        dt: renderDt,
+        gameTime: this.gameTime,
+        camX: this.cam.x,
+        camY: this.cam.y,
+        camShake,
+        world: this.world,
+        atlas: this.atlas,
+        fogBitmap: this.ensureActiveFogBitmap(),
+        fogRevision: this.fogRevision,
+        player: this.player,
+        remotePlayers: this.remotePlayers,
+        afterimages: this.afterimages,
+        mobs: this.mobs,
+        boss: this.boss,
+        drops: this.drops,
+        projectiles: this.projectiles,
+        particles: this.particles,
+        lightFlashes: this.lightFlashes,
+        warnings: this.warnings,
+        bossRespawns: this.fixedBossCooldowns,
+        dungeonCleared: this.dungeonCleared,
+        lightningFlash: this.lightningFlash,
+        quality,
+        sun,
+        weather: weatherVisuals,
+      });
+      renderHd2dOverlay2d(this.ctx, {
+        vw: this.vw,
+        vh: this.vh,
+        gameTime: this.gameTime,
+        world: this.world,
+        player: this.player,
+        remotePlayers: this.remotePlayers,
+        mobs: this.mobs,
+        boss: this.boss,
+        floaters: this.floaters,
+        activeQuest: this.activeQuest,
+        atLevelCap: this.player.level >= levelCap,
+        bossRespawns: this.fixedBossCooldowns,
+        dungeonCleared: this.dungeonCleared,
+        lightningFlash: this.lightningFlash,
+        comboCount: this.comboCount,
+        comboVignettePulse: this.comboVignettePulse,
+        projectToScreen: (wx, wy, heightPx) => this.threeStage!.worldToScreenPx(wx, wy, heightPx),
+      });
+      return;
+    }
+
+    this.ctx.fillStyle = '#070b10';
+    this.ctx.fillRect(0, 0, this.vw, this.vh);
     renderWorld(this.ctx, {
       vw: this.vw,
       vh: this.vh,
       camX: this.cam.x,
       camY: this.cam.y,
-      camShake: this.camShake,
+      camShake,
       gameTime: this.gameTime,
       world: this.world,
       atlas: this.atlas,
@@ -6978,6 +8573,9 @@ export class GameEngine {
       bossRespawns: this.fixedBossCooldowns,
       dungeonCleared: this.dungeonCleared,
       forceFullRedraw: forceFull,
+      quality,
+      sun,
+      weatherVisuals,
     });
   }
 
@@ -7078,6 +8676,13 @@ export class GameEngine {
       nearInteract: this.started && !this.paused ? this.getNearInteract() : null,
       nearSignpost: this.started && !this.paused ? this.getNearSignpost() : null,
       muted: sfx.isMuted(),
+      showFps: Boolean(this.account.settings?.showFps),
+      fps: this.account.settings?.showFps ? this.liveFps : null,
+      frameMs: this.account.settings?.showFps ? this.liveFrameMs : null,
+      graphicsPreset: this.account.settings?.graphicsPreset ?? 'high_mid',
+      targetPriority: this.account.settings?.targetPriority ?? 'nearest',
+      autoAimEnabled: this.account.settings?.autoAimEnabled ?? true,
+      keybindings: { ...(this.account.settings?.keybindings ?? DEFAULT_KEYBINDINGS) },
       shopOpen: this.shopOpen,
       questOpen: this.questOpen,
       inventoryOpen: this.inventoryOpen,
@@ -7090,6 +8695,13 @@ export class GameEngine {
       worldMapOpen: this.worldMapOpen,
       dungeonOpen: this.dungeonOpen,
       socialOpen: this.socialOpen,
+      checkInOpen: this.checkInOpen,
+      dailyCheckIns: this.playMode === 'singleplayer' ? (this.account.dailyCheckIns ?? {}) : {},
+      canClaimDailyCheckIn: getDailyCheckInStatus(
+        this.account,
+        this.playMode,
+        this.worldId
+      ).canClaim,
       shopPrices: { ...this.shopPrices },
       armorStock: [...this.armorStock],
       equipped: { ...this.equipped },

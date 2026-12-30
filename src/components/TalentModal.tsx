@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { ArrowUpCircle, Sparkles, X } from 'lucide-react';
 import { getTalentCost, TALENT_DEFS } from '../game/rules';
 import type { AccountData, TalentId } from '../game/types';
@@ -9,6 +10,17 @@ interface TalentModalProps {
 }
 
 export function TalentModal({ account, onUpgrade, onClose }: TalentModalProps) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   return (
     <div
       className="modal-backdrop bg-slate-950/75"

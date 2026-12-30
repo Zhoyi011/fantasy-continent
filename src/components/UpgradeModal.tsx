@@ -117,9 +117,9 @@ export function UpgradeModal({
             当前没有可强化的装备，请先从军械商人购买、铁匠锻造或野外打怪获取装备。
           </div>
         ) : (
-          <div className="mt-3 grid grid-cols-1 sm:grid-cols-12 gap-3 flex-1 min-h-0 max-sm:overflow-y-auto max-sm:game-scroll max-sm:pb-5 sm:overflow-hidden">
+          <div className="mt-3 grid grid-cols-1 sm:grid-cols-12 gap-3 flex-1 min-h-0 modal-split-grid max-sm:pb-5">
             {/* Left Gear List */}
-            <div className="sm:col-span-5 flex flex-col gap-2 sm:min-h-0 sm:overflow-y-auto sm:game-scroll sm:pr-1 pb-1">
+            <div className="sm:col-span-5 flex flex-col gap-2 modal-split-scroll sm:pr-1 pb-1">
               {candidates.map((cand) => {
                 const key = `${cand.source}:${cand.item.id}`;
                 const active = selected && `${selected.source}:${selected.item.id}` === key;
@@ -154,7 +154,7 @@ export function UpgradeModal({
 
             {/* Right Upgrade Inspector */}
             {selected && cost && (
-              <div className="sm:col-span-7 rounded-xl border border-slate-700/80 bg-slate-900/75 p-3.5 sm:p-4 flex flex-col justify-between gap-3 sm:min-h-0 sm:overflow-y-auto sm:game-scroll">
+              <div className="sm:col-span-7 rounded-xl border border-slate-700/80 bg-slate-900/75 p-3.5 sm:p-4 flex flex-col justify-between gap-3 modal-split-scroll">
                 <div>
                   <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
                     <div>

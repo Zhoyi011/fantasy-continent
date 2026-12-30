@@ -1,14 +1,20 @@
 import Peer, { type DataConnection } from 'peerjs';
 import type {
   BossSkillKind,
+  ClassBranch,
   ClassId,
   EliteAffixId,
   GearItem,
+  MaterialBag,
   MaterialId,
   PartyMemberInfo,
   PartyState,
   QuestType,
   SkillBookItem,
+  SkillPattern,
+  TradeOffer,
+  TradeSession,
+  WeaponKind,
   WorldId,
 } from '../game/types';
 import type { BossEntity, MobBehavior } from '../engine/entities';
@@ -35,7 +41,11 @@ export interface RoomPlayerPayload {
   facingAng: number;
   hp: number;
   maxHp: number;
+  shieldHp?: number;
   isAttacking: boolean;
+  attackSeq?: number;
+  comboStep?: number;
+  swingDir?: 1 | -1;
 }
 
 export interface SyncMobPayload {
@@ -124,6 +134,25 @@ export interface EntityHitPayload {
   fromName: string;
 }
 
+export interface EntityDamagePayload {
+  eventId: string;
+  mapKey: string;
+  targetKind: 'mob' | 'boss';
+  targetId: string;
+  attackerId: string;
+  attackerName: string;
+  dmg: number;
+  crit: boolean;
+  absorbed?: number;
+  shieldBroke?: boolean;
+  shieldRemaining?: number;
+  x: number;
+  y: number;
+  fromX: number;
+  fromY: number;
+  color?: string;
+}
+
 export type WorldActionKind =
   | {
       kind: 'mob_proj';
@@ -155,6 +184,75 @@ export type WorldActionKind =
 export interface WorldActionPayload {
   mapKey: string;
   action: WorldActionKind;
+}
+
+export type PlayerVfxDetail =
+  | {
+      kind: 'basic';
+      classId: ClassId;
+      weaponKind: WeaponKind;
+      color: string;
+      swingTotal: number;
+      comboStep?: number;
+      swingDir?: 1 | -1;
+      reach?: number;
+      halfArc?: number;
+      proj?: {
+        speed: number;
+        life: number;
+        r: number;
+        shape?: 'orb' | 'trident' | 'crescent';
+        isFire?: boolean;
+        spawnOffset?: number;
+      };
+    }
+  | {
+      kind: 'skill';
+      pattern: SkillPattern;
+      classId: ClassId;
+      archetype: ClassBranch;
+      color: string;
+      radius: number;
+      swingTotal?: number;
+      swingDir?: 1 | -1;
+      castX?: number;
+      castY?: number;
+      endX?: number;
+      endY?: number;
+      healHp?: number;
+      shieldHp?: number;
+      projCount?: number;
+      spread?: number;
+      projSpeed?: number;
+      projLife?: number;
+      projRadius?: number;
+      projShape?: 'orb' | 'trident' | 'crescent';
+      isFire?: boolean;
+      explosive?: boolean;
+      explodeRadius?: number;
+    }
+  | {
+      kind: 'dash';
+      classId: ClassId;
+      color: string;
+      endX?: number;
+      endY?: number;
+      dashTime?: number;
+    }
+  | {
+      kind: 'potion';
+      healHp?: number;
+    };
+
+export interface PlayerVfxPayload {
+  fromId: string;
+  mapKey: string;
+  seq: number;
+  attackSeq?: number;
+  x: number;
+  y: number;
+  ang: number;
+  vfx: PlayerVfxDetail;
 }
 
 export interface WorldKillPayload {
@@ -214,8 +312,27 @@ export type PeerRoomPacket =
   | ({ type: 'world_entities' } & WorldEntitiesPayload)
   | { type: 'world_sync_req'; mapKey: string; fromId: string }
   | ({ type: 'entity_hit' } & EntityHitPayload)
+  | ({ type: 'entity_damage' } & EntityDamagePayload)
   | ({ type: 'world_action' } & WorldActionPayload)
   | ({ type: 'world_kill' } & WorldKillPayload)
+  | ({ type: 'player_vfx' } & PlayerVfxPayload)
+  | { type: 'trade_request'; targetUid: string }
+  | { type: 'trade_accept'; tradeId: string }
+  | { type: 'trade_decline'; tradeId: string }
+  | { type: 'trade_update_offer'; tradeId: string; offer: Partial<TradeOffer> }
+  | { type: 'trade_toggle_lock'; tradeId: string }
+  | { type: 'trade_confirm'; tradeId: string }
+  | { type: 'trade_cancel'; tradeId: string }
+  | { type: 'trade_invite'; tradeId: string; fromUid: string; fromName: string }
+  | { type: 'trade_state'; trade: TradeSession }
+  | {
+      type: 'trade_executed';
+      tradeId: string;
+      peerName: string;
+      give: TradeOffer;
+      receive: TradeOffer;
+    }
+  | { type: 'room_notice'; level: 'ok' | 'warn'; text: string }
   | { type: 'leave'; id: string }
   | { type: 'host_closed'; reason: string };
 
@@ -232,8 +349,19 @@ export type PeerRoomEvent =
   | ({ type: 'world_entities' } & WorldEntitiesPayload)
   | { type: 'world_sync_req'; mapKey: string; fromId: string }
   | ({ type: 'entity_hit' } & EntityHitPayload)
+  | ({ type: 'entity_damage' } & EntityDamagePayload)
   | ({ type: 'world_action' } & WorldActionPayload)
   | ({ type: 'world_kill' } & WorldKillPayload)
+  | ({ type: 'player_vfx' } & PlayerVfxPayload)
+  | { type: 'trade_invite'; tradeId: string; fromUid: string; fromName: string }
+  | { type: 'trade_state'; trade: TradeSession }
+  | {
+      type: 'trade_executed';
+      tradeId: string;
+      peerName: string;
+      give: TradeOffer;
+      receive: TradeOffer;
+    }
   | { type: 'room_closed'; reason: string }
   | { type: 'left' }
   | { type: 'notice'; level: 'ok' | 'warn'; text: string };
@@ -301,7 +429,17 @@ export function sanitizeRoomPlayerPayload(
     facingAng: Number.isFinite(raw.facingAng) ? Number(raw.facingAng) : 0,
     hp: safeHp,
     maxHp: safeMaxHp,
+    ...(typeof raw.shieldHp === 'number' && Number.isFinite(raw.shieldHp) && raw.shieldHp >= 0
+      ? { shieldHp: Math.round(raw.shieldHp) }
+      : {}),
     isAttacking: Boolean(raw.isAttacking),
+    ...(typeof raw.attackSeq === 'number' && Number.isFinite(raw.attackSeq) && raw.attackSeq >= 0
+      ? { attackSeq: Math.floor(raw.attackSeq) }
+      : {}),
+    ...(typeof raw.comboStep === 'number' && Number.isFinite(raw.comboStep) && raw.comboStep >= 0
+      ? { comboStep: Math.floor(raw.comboStep) % 3 }
+      : {}),
+    ...(raw.swingDir === 1 || raw.swingDir === -1 ? { swingDir: raw.swingDir } : {}),
   };
 }
 
@@ -349,6 +487,8 @@ export class HostRoomRegistry {
   private partyLeaderId: string | null = null;
   private partyExpShareRatio = 35;
   private partyMemberIds: string[] = [];
+  private readonly trades = new Map<string, TradeSession>();
+  private tradeSeq = 1;
 
   constructor(roomCode: string, password: string, hostPlayer: RoomPlayerPayload) {
     this.roomCode = roomCode;
@@ -367,6 +507,10 @@ export class HostRoomRegistry {
 
   public isConnVerified(connKey: string): boolean {
     return this.connToMemberId.has(connKey);
+  }
+
+  public getMemberIdForConn(connKey: string): string | undefined {
+    return this.connToMemberId.get(connKey);
   }
 
   public getPartyState(): PartyState | null {
@@ -483,6 +627,303 @@ export class HostRoomRegistry {
     this.members.set(this.hostId, clean);
   }
 
+  private createEmptyTradeOffer(uid: string): TradeOffer {
+    return {
+      uid,
+      gold: 0,
+      gear: [],
+      materials: {},
+      skillBooks: [],
+      locked: false,
+      confirmed: false,
+    };
+  }
+
+  private cloneTradeSession(t: TradeSession): TradeSession {
+    return {
+      ...t,
+      offers: {
+        [t.initiatorUid]: {
+          ...t.offers[t.initiatorUid],
+          gear: [...t.offers[t.initiatorUid].gear],
+          materials: { ...t.offers[t.initiatorUid].materials },
+          skillBooks: [...t.offers[t.initiatorUid].skillBooks],
+        },
+        [t.targetUid]: {
+          ...t.offers[t.targetUid],
+          gear: [...t.offers[t.targetUid].gear],
+          materials: { ...t.offers[t.targetUid].materials },
+          skillBooks: [...t.offers[t.targetUid].skillBooks],
+        },
+      },
+    };
+  }
+
+  public requestTradeForMember(
+    initiatorId: string,
+    targetUid: string
+  ): {
+    directMessages?: { memberId: string; packet: PeerRoomPacket }[];
+    noticeText?: string;
+    noticeLevel?: 'ok' | 'warn';
+  } {
+    const initiator = this.members.get(initiatorId);
+    const target = this.members.get(targetUid);
+    if (!initiator || !target || initiatorId === targetUid) {
+      return {
+        directMessages: [
+          {
+            memberId: initiatorId,
+            packet: { type: 'room_notice', level: 'warn', text: '目标玩家不在当前房间内，无法发起交易' },
+          },
+        ],
+      };
+    }
+    for (const existing of this.trades.values()) {
+      if (
+        existing.status !== 'cancelled' &&
+        existing.status !== 'completed' &&
+        (existing.initiatorUid === initiatorId ||
+          existing.targetUid === initiatorId ||
+          existing.initiatorUid === targetUid ||
+          existing.targetUid === targetUid)
+      ) {
+        return {
+          directMessages: [
+            {
+              memberId: initiatorId,
+              packet: { type: 'room_notice', level: 'warn', text: '你或对方当前已有进行中的交易会话' },
+            },
+          ],
+        };
+      }
+    }
+
+    const id = `tr_${this.roomCode}_${this.tradeSeq++}`;
+    const session: TradeSession = {
+      id,
+      initiatorUid: initiatorId,
+      targetUid,
+      initiatorName: initiator.name,
+      targetName: target.name,
+      status: 'pending',
+      offers: {
+        [initiatorId]: this.createEmptyTradeOffer(initiatorId),
+        [targetUid]: this.createEmptyTradeOffer(targetUid),
+      },
+    };
+    this.trades.set(id, session);
+    return {
+      directMessages: [
+        {
+          memberId: targetUid,
+          packet: {
+            type: 'trade_invite',
+            tradeId: id,
+            fromUid: initiatorId,
+            fromName: initiator.name,
+          },
+        },
+        {
+          memberId: initiatorId,
+          packet: {
+            type: 'room_notice',
+            level: 'ok',
+            text: `已向 ${target.name} 发送面对面交易请求`,
+          },
+        },
+      ],
+    };
+  }
+
+  public handleTradeActionForMember(
+    memberId: string,
+    packet: Extract<
+      PeerRoomPacket,
+      {
+        type:
+          | 'trade_accept'
+          | 'trade_decline'
+          | 'trade_update_offer'
+          | 'trade_toggle_lock'
+          | 'trade_confirm'
+          | 'trade_cancel';
+      }
+    >
+  ): {
+    directMessages?: { memberId: string; packet: PeerRoomPacket }[];
+    noticeText?: string;
+    noticeLevel?: 'ok' | 'warn';
+  } {
+    const t = this.trades.get(packet.tradeId);
+    if (!t) return {};
+    if (memberId !== t.initiatorUid && memberId !== t.targetUid) return {};
+    const peerUid = memberId === t.initiatorUid ? t.targetUid : t.initiatorUid;
+
+    if (packet.type === 'trade_accept') {
+      if (t.targetUid !== memberId || t.status !== 'pending') return {};
+      t.status = 'active';
+      const snap = this.cloneTradeSession(t);
+      return {
+        directMessages: [
+          { memberId: t.initiatorUid, packet: { type: 'trade_state', trade: snap } },
+          { memberId: t.targetUid, packet: { type: 'trade_state', trade: snap } },
+        ],
+      };
+    }
+
+    if (packet.type === 'trade_decline' || packet.type === 'trade_cancel') {
+      t.status = 'cancelled';
+      const snap = this.cloneTradeSession(t);
+      this.trades.delete(t.id);
+      return {
+        directMessages: [
+          { memberId: t.initiatorUid, packet: { type: 'trade_state', trade: snap } },
+          { memberId: t.targetUid, packet: { type: 'trade_state', trade: snap } },
+        ],
+      };
+    }
+
+    if (t.status !== 'active') return {};
+
+    if (packet.type === 'trade_update_offer') {
+      const prev = t.offers[memberId] ?? this.createEmptyTradeOffer(memberId);
+      const nextOffer = packet.offer ?? {};
+      const cleanMaterials: MaterialBag = {};
+      const rawMats = nextOffer.materials !== undefined ? nextOffer.materials : prev.materials;
+      if (rawMats && typeof rawMats === 'object') {
+        for (const [k, v] of Object.entries(rawMats)) {
+          const n = Math.max(0, Math.floor(Number(v) || 0));
+          if (n > 0) cleanMaterials[k as keyof MaterialBag] = n;
+        }
+      }
+      t.offers[memberId] = {
+        uid: memberId,
+        gold:
+          nextOffer.gold !== undefined
+            ? Math.max(0, Math.floor(Number(nextOffer.gold) || 0))
+            : prev.gold,
+        gear:
+          nextOffer.gear !== undefined
+            ? Array.isArray(nextOffer.gear)
+              ? nextOffer.gear.slice(0, 12)
+              : []
+            : prev.gear,
+        materials: cleanMaterials,
+        skillBooks:
+          nextOffer.skillBooks !== undefined
+            ? Array.isArray(nextOffer.skillBooks)
+              ? nextOffer.skillBooks.slice(0, 8)
+              : []
+            : prev.skillBooks,
+        locked: false,
+        confirmed: false,
+      };
+      t.offers[peerUid].locked = false;
+      t.offers[peerUid].confirmed = false;
+      const snap = this.cloneTradeSession(t);
+      return {
+        directMessages: [
+          { memberId: t.initiatorUid, packet: { type: 'trade_state', trade: snap } },
+          { memberId: t.targetUid, packet: { type: 'trade_state', trade: snap } },
+        ],
+      };
+    }
+
+    if (packet.type === 'trade_toggle_lock') {
+      const myOffer = t.offers[memberId];
+      if (!myOffer) return {};
+      myOffer.locked = !myOffer.locked;
+      if (!myOffer.locked) {
+        myOffer.confirmed = false;
+      }
+      const snap = this.cloneTradeSession(t);
+      return {
+        directMessages: [
+          { memberId: t.initiatorUid, packet: { type: 'trade_state', trade: snap } },
+          { memberId: t.targetUid, packet: { type: 'trade_state', trade: snap } },
+        ],
+      };
+    }
+
+    if (packet.type === 'trade_confirm') {
+      const myOffer = t.offers[memberId];
+      const peerOffer = t.offers[peerUid];
+      if (!myOffer || !peerOffer) return {};
+      if (!myOffer.locked || !peerOffer.locked) {
+        return {
+          directMessages: [
+            {
+              memberId,
+              packet: {
+                type: 'room_notice',
+                level: 'warn',
+                text: '需双方先锁定物品后方可确认交易',
+              },
+            },
+          ],
+        };
+      }
+      myOffer.confirmed = true;
+      if (myOffer.confirmed && peerOffer.confirmed) {
+        t.status = 'completed';
+        const snap = this.cloneTradeSession(t);
+        this.trades.delete(t.id);
+        return {
+          directMessages: [
+            {
+              memberId: t.initiatorUid,
+              packet: {
+                type: 'trade_executed',
+                tradeId: t.id,
+                peerName: t.targetName,
+                give: snap.offers[t.initiatorUid],
+                receive: snap.offers[t.targetUid],
+              },
+            },
+            {
+              memberId: t.targetUid,
+              packet: {
+                type: 'trade_executed',
+                tradeId: t.id,
+                peerName: t.initiatorName,
+                give: snap.offers[t.targetUid],
+                receive: snap.offers[t.initiatorUid],
+              },
+            },
+          ],
+        };
+      }
+      const snap = this.cloneTradeSession(t);
+      return {
+        directMessages: [
+          { memberId: t.initiatorUid, packet: { type: 'trade_state', trade: snap } },
+          { memberId: t.targetUid, packet: { type: 'trade_state', trade: snap } },
+        ],
+      };
+    }
+
+    return {};
+  }
+
+  private cancelTradesForMember(
+    memberId: string
+  ): { memberId: string; packet: PeerRoomPacket }[] {
+    const out: { memberId: string; packet: PeerRoomPacket }[] = [];
+    for (const [tid, t] of this.trades.entries()) {
+      if (t.initiatorUid === memberId || t.targetUid === memberId) {
+        t.status = 'cancelled';
+        const peerUid = t.initiatorUid === memberId ? t.targetUid : t.initiatorUid;
+        out.push({
+          memberId: peerUid,
+          packet: { type: 'trade_state', trade: this.cloneTradeSession(t) },
+        });
+        this.trades.delete(tid);
+      }
+    }
+    return out;
+  }
+
   public handlePacket(
     connKey: string,
     packet: PeerRoomPacket
@@ -494,9 +935,11 @@ export class HostRoomRegistry {
     relayToParty?: PeerRoomPacket;
     relayToRoom?: PeerRoomPacket;
     relayExcludeConnKey?: string;
+    directMessages?: { memberId: string; packet: PeerRoomPacket }[];
     joinedName?: string;
     leftName?: string;
     noticeText?: string;
+    noticeLevel?: 'ok' | 'warn';
   } {
     if (!packet || typeof packet !== 'object') return {};
 
@@ -600,10 +1043,24 @@ export class HostRoomRegistry {
       };
     }
 
+    if (packet.type === 'player_vfx') {
+      return {
+        relayToRoom: { ...packet, fromId: verifiedId },
+        relayExcludeConnKey: connKey,
+      };
+    }
+
+    if (packet.type === 'entity_hit') {
+      return {
+        relayToRoom: { ...packet, fromId: verifiedId },
+        relayExcludeConnKey: connKey,
+      };
+    }
+
     if (
       packet.type === 'world_entities' ||
       packet.type === 'world_sync_req' ||
-      packet.type === 'entity_hit' ||
+      packet.type === 'entity_damage' ||
       packet.type === 'world_action' ||
       packet.type === 'world_kill'
     ) {
@@ -613,8 +1070,24 @@ export class HostRoomRegistry {
       };
     }
 
+    if (packet.type === 'trade_request') {
+      return this.requestTradeForMember(verifiedId, packet.targetUid);
+    }
+
+    if (
+      packet.type === 'trade_accept' ||
+      packet.type === 'trade_decline' ||
+      packet.type === 'trade_update_offer' ||
+      packet.type === 'trade_toggle_lock' ||
+      packet.type === 'trade_confirm' ||
+      packet.type === 'trade_cancel'
+    ) {
+      return this.handleTradeActionForMember(verifiedId, packet);
+    }
+
     if (packet.type === 'leave') {
       const prev = this.members.get(verifiedId);
+      const directMessages = this.cancelTradesForMember(verifiedId);
       const partyRes = this.leavePartyForMember(verifiedId);
       this.connToMemberId.delete(connKey);
       this.members.delete(verifiedId);
@@ -622,6 +1095,7 @@ export class HostRoomRegistry {
         closeSender: true,
         broadcastMembers: this.getMembers(),
         broadcastParty: partyRes.party,
+        directMessages,
         leftName: prev?.name,
       };
     }
@@ -633,10 +1107,12 @@ export class HostRoomRegistry {
     removedName?: string;
     broadcastMembers?: RoomPlayerPayload[];
     broadcastParty?: PartyState | null;
+    directMessages?: { memberId: string; packet: PeerRoomPacket }[];
   } {
     const memberId = this.connToMemberId.get(connKey);
     if (!memberId) return {};
     this.connToMemberId.delete(connKey);
+    const directMessages = this.cancelTradesForMember(memberId);
     const partyRes = this.leavePartyForMember(memberId);
     const prev = this.members.get(memberId);
     this.members.delete(memberId);
@@ -644,6 +1120,7 @@ export class HostRoomRegistry {
       removedName: prev?.name,
       broadcastMembers: this.getMembers(),
       broadcastParty: partyRes.party,
+      directMessages,
     };
   }
 }
@@ -883,6 +1360,9 @@ class PeerRoomClient {
         this.hostConns.delete(connKey);
         if (!this.hostRegistry) return;
         const removed = this.hostRegistry.removeConnection(connKey);
+        if (removed.directMessages) {
+          this.deliverHostDirectMessages(removed.directMessages);
+        }
         if (removed.broadcastMembers) {
           this.broadcastMembersNow(removed.broadcastMembers, removed.broadcastParty ?? null);
           this.emit({ type: 'members', members: removed.broadcastMembers });
@@ -945,9 +1425,13 @@ class PeerRoomClient {
         if (res.noticeText) {
           this.emit({
             type: 'notice',
-            level: 'ok',
+            level: res.noticeLevel ?? 'ok',
             text: res.noticeText,
           });
+        }
+
+        if (res.directMessages) {
+          this.deliverHostDirectMessages(res.directMessages);
         }
 
         if (res.relayToParty) {
@@ -996,6 +1480,12 @@ class PeerRoomClient {
       if (packet.fromId === this.selfId) return;
       this.emit(packet);
     } else if (packet.type === 'entity_hit') {
+      if (packet.fromId === this.selfId) return;
+      this.emit(packet);
+    } else if (packet.type === 'entity_damage') {
+      if (packet.attackerId === this.selfId) return;
+      this.emit(packet);
+    } else if (packet.type === 'player_vfx') {
       if (packet.fromId === this.selfId) return;
       this.emit(packet);
     } else if (packet.type === 'world_action') {
@@ -1179,10 +1669,20 @@ class PeerRoomClient {
             packet.type === 'world_entities' ||
             packet.type === 'world_sync_req' ||
             packet.type === 'entity_hit' ||
+            packet.type === 'entity_damage' ||
             packet.type === 'world_action' ||
-            packet.type === 'world_kill'
+            packet.type === 'world_kill' ||
+            packet.type === 'player_vfx'
           ) {
             this.dispatchIncomingRoomActionToLocal(packet);
+          } else if (
+            packet.type === 'trade_invite' ||
+            packet.type === 'trade_state' ||
+            packet.type === 'trade_executed'
+          ) {
+            this.emit(packet);
+          } else if (packet.type === 'room_notice') {
+            this.emit({ type: 'notice', level: packet.level, text: packet.text });
           } else if (packet.type === 'host_closed') {
             const reason = packet.reason || '房主已离开并关闭房间';
             this.leaveRoom(true);
@@ -1366,6 +1866,19 @@ class PeerRoomClient {
     }
   }
 
+  public sendEntityDamage(payload: EntityDamagePayload): void {
+    if (!this.connected || !this.role) return;
+    const packet: PeerRoomPacket = {
+      type: 'entity_damage',
+      ...payload,
+    };
+    if (this.role === 'host') {
+      this.broadcastPacketToGuests(packet);
+    } else {
+      this.sendToHost(packet);
+    }
+  }
+
   public sendWorldAction(payload: WorldActionPayload): void {
     if (!this.connected || !this.role) return;
     const packet: PeerRoomPacket = {
@@ -1389,6 +1902,118 @@ class PeerRoomClient {
       this.broadcastPacketToGuests(packet);
     } else {
       this.sendToHost(packet);
+    }
+  }
+
+  public sendPlayerVfx(payload: Omit<PlayerVfxPayload, 'fromId'>): void {
+    if (!this.connected || !this.role) return;
+    const packet: PeerRoomPacket = {
+      type: 'player_vfx',
+      ...payload,
+      fromId: this.selfId,
+    };
+    if (this.role === 'host') {
+      this.broadcastPacketToGuests(packet);
+    } else {
+      this.sendToHost(packet);
+    }
+  }
+
+  public requestTrade(targetUid: string): void {
+    if (!this.connected || !this.role) return;
+    if (this.role === 'host' && this.hostRegistry) {
+      const res = this.hostRegistry.requestTradeForMember(this.selfId, targetUid);
+      if (res.directMessages) this.deliverHostDirectMessages(res.directMessages);
+      if (res.noticeText) {
+        this.emit({ type: 'notice', level: res.noticeLevel ?? 'ok', text: res.noticeText });
+      }
+      return;
+    }
+    this.sendToHost({ type: 'trade_request', targetUid });
+  }
+
+  public acceptTrade(tradeId: string): void {
+    this.dispatchTradePacket({ type: 'trade_accept', tradeId });
+  }
+
+  public declineTrade(tradeId: string): void {
+    this.dispatchTradePacket({ type: 'trade_decline', tradeId });
+  }
+
+  public updateTradeOffer(tradeId: string, offer: Partial<TradeOffer>): void {
+    this.dispatchTradePacket({ type: 'trade_update_offer', tradeId, offer });
+  }
+
+  public toggleTradeLock(tradeId: string): void {
+    this.dispatchTradePacket({ type: 'trade_toggle_lock', tradeId });
+  }
+
+  public confirmTrade(tradeId: string): void {
+    this.dispatchTradePacket({ type: 'trade_confirm', tradeId });
+  }
+
+  public cancelTrade(tradeId: string): void {
+    this.dispatchTradePacket({ type: 'trade_cancel', tradeId });
+  }
+
+  private dispatchTradePacket(
+    packet: Extract<
+      PeerRoomPacket,
+      {
+        type:
+          | 'trade_accept'
+          | 'trade_decline'
+          | 'trade_update_offer'
+          | 'trade_toggle_lock'
+          | 'trade_confirm'
+          | 'trade_cancel';
+      }
+    >
+  ): void {
+    if (!this.connected || !this.role) return;
+    if (this.role === 'host' && this.hostRegistry) {
+      const res = this.hostRegistry.handleTradeActionForMember(this.selfId, packet);
+      if (res.directMessages) this.deliverHostDirectMessages(res.directMessages);
+      if (res.noticeText) {
+        this.emit({ type: 'notice', level: res.noticeLevel ?? 'ok', text: res.noticeText });
+      }
+      return;
+    }
+    this.sendToHost(packet);
+  }
+
+  private deliverHostDirectMessages(
+    messages: { memberId: string; packet: PeerRoomPacket }[]
+  ): void {
+    if (this.role !== 'host' || !this.hostRegistry) return;
+    for (const msg of messages) {
+      if (msg.memberId === this.selfId) {
+        if (
+          msg.packet.type === 'trade_invite' ||
+          msg.packet.type === 'trade_state' ||
+          msg.packet.type === 'trade_executed'
+        ) {
+          this.emit(msg.packet);
+        } else if (msg.packet.type === 'room_notice') {
+          this.emit({
+            type: 'notice',
+            level: msg.packet.level,
+            text: msg.packet.text,
+          });
+        }
+        continue;
+      }
+      for (const [connKey, conn] of this.hostConns.entries()) {
+        if (!this.hostRegistry.isConnVerified(connKey)) continue;
+        if (this.hostRegistry.getMemberIdForConn(connKey) === msg.memberId && conn.open) {
+          try {
+            conn.send(msg.packet);
+          } catch {
+            // ignore closed channel
+          }
+          break;
+        }
+      }
     }
   }
 

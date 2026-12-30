@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  formatHpCompact,
+  getMobNameplateMetrics,
+  hasMonsterArt,
+  MONSTER_ART_NAMES,
+} from '../engine/mobArt';
+import {
   ACHIEVEMENT_DEFS,
   advanceQuestProgress,
   applyDeathLevelPenalty,
@@ -16,6 +22,7 @@ import {
   canLearnSkillBook,
   canSpawnMobAtPosition,
   canUnlockHiddenClass,
+  claimDailyCheckInForAccount,
   CLASS_DEFS,
   CLASS_LIST,
   computeAchievementBonuses,
@@ -28,9 +35,13 @@ import {
   createCraftedItem,
   createDefaultAccountData,
   createFogBitmap,
+  DAILY_CHECKIN_COOLDOWN_MS,
   DAY_CYCLE_DURATION,
   DEATH_LEVEL_PENALTY,
   decodeFogBitmap,
+  DEFAULT_KEYBINDINGS,
+  DEFAULT_SETTINGS,
+  DROP_MAGNET_DELAY,
   DUNGEON_FLOORS,
   ELITE_AFFIX_DEFS,
   ELITE_AFFIX_LIST,
@@ -38,12 +49,15 @@ import {
   evaluateAchievements,
   expNeeded,
   exportAccountJson,
+  formatCheckInCooldown,
   generateGearItem,
   generateSkillBookItem,
   getBreakthroughCap,
   getBreakthroughQuestForTier,
   getCanvasTapInteractConfig,
   getClassesByArchetype,
+  getDailyCheckInStatus,
+  getDropVisualProfile,
   getDungeonFloorDef,
   getDungeonPartyDifficultyMultiplier,
   getEffectiveBasicCooldown,
@@ -70,18 +84,22 @@ import {
   MIN_BASIC_COOLDOWN,
   MIN_MOB_SPAWN_SPACING,
   MOB_CHUNK_TILES,
+  normalizeEventKeyToken,
   pickEliteAffix,
   QUEST_CATALOG,
+  rebindKeybinding,
   resolvePartyLootRecipient,
   resolveWeatherForWorldAndTime,
   revealFogCircle,
   rollDamage,
   sanitizeAccountData,
+  sanitizeGameSettings,
   sanitizePlayerDisplayName,
   scoreGearForClass,
   sellJunkGear,
   shouldApplyDeathLevelPenalty,
   splitPartyExp,
+  stepDropBouncePhysics,
   TALENT_DEFS,
   upgradeGearBatch,
   upgradeGearItem,
@@ -696,8 +714,13 @@ test('breakthrough quests grow progressively harder and worldLevel scales with t
   const btQuest0 = getBreakthroughQuestForTier(0, 'world1');
   const btQuest1 = getBreakthroughQuestForTier(1, 'world1');
   const btQuest2 = getBreakthroughQuestForTier(2, 'world2');
-  assert.ok(btQuest1.target > btQuest0.target);
-  assert.ok(btQuest2.target > btQuest1.target);
+  assert.equal(btQuest0.target, 1);
+  assert.equal(btQuest0.altType, 'kill_mobs');
+  assert.equal(btQuest0.altTarget, 80);
+  assert.equal(btQuest1.target, 2);
+  assert.equal(btQuest1.altTarget, 160);
+  assert.equal(btQuest2.target, 3);
+  assert.equal(btQuest2.altTarget, 240);
 
   let qState: ActiveQuestState = {
     questId: btQuest0.id,
@@ -706,6 +729,47 @@ test('breakthrough quests grow progressively harder and worldLevel scales with t
     isBreakthrough: true,
     targetTier: 1,
   };
+  // Trial Tower (dungeon) bosses must NOT count toward breakthrough quests
+  const afterDungeonKill = advanceQuestProgress(qState, 'kill_boss', 1, 0, 'dungeon')!;
+  assert.equal(afterDungeonKill.progress, 0);
+  assert.equal(afterDungeonKill.completed, false);
+  const afterCrossWorldDungeonShare = advanceQuestProgress(qState, 'kill_boss', 1, 0, 'world1', {
+    sourceWorldId: 'dungeon',
+  })!;
+  assert.equal(afterCrossWorldDungeonShare.progress, 0);
+  assert.equal(afterCrossWorldDungeonShare.completed, false);
+  assert.equal(btQuest1.desc.includes('试炼之塔首领不计入突破'), true);
+
+  // Alternative mob kill track (80 mobs for Lv.10, 160 for Lv.20) completes breakthrough cleanly even with 0 bosses
+  let mobPathState = advanceQuestProgress(qState, 'kill_mobs', 40, 0, 'world1')!;
+  assert.equal(mobPathState.altProgress, 40);
+  assert.equal(mobPathState.completed, false);
+  mobPathState = advanceQuestProgress(mobPathState, 'kill_mobs', 40, 0, 'world1')!;
+  assert.equal(mobPathState.altProgress, 80);
+  assert.equal(mobPathState.completed, true);
+
+  const tier1MobPath: ActiveQuestState = {
+    questId: btQuest1.id,
+    progress: 0,
+    completed: false,
+    isBreakthrough: true,
+    targetTier: 2,
+  };
+  assert.equal(advanceQuestProgress(tier1MobPath, 'kill_mobs', 80, 1, 'world2')?.completed, false);
+  assert.equal(advanceQuestProgress(tier1MobPath, 'kill_mobs', 160, 1, 'world2')?.completed, true);
+
+  // Regular non-breakthrough bounty_boss may still count dungeon boss
+  const normalBossBounty: ActiveQuestState = {
+    questId: 'bounty_boss',
+    progress: 0,
+    completed: false,
+  };
+  assert.equal(
+    advanceQuestProgress(normalBossBounty, 'kill_boss', 1, 0, 'dungeon')?.completed,
+    true
+  );
+
+  // World Boss kills in open worlds (world1 / grand_city / world2) advance breakthrough normally
   qState = advanceQuestProgress(qState, 'kill_boss', btQuest0.target, 0, 'world1')!;
   assert.equal(qState.completed, true);
 
@@ -722,6 +786,14 @@ test('bestiary has 67 entries (65 regular mobs + 2 boss classes) within Firestor
   assert.equal(MOB_TYPES.length, 65);
   assert.equal(BESTIARY_MONSTERS.length, 67);
   assert.ok(BESTIARY_MONSTERS.length + 4 <= 256);
+
+  assert.equal(MONSTER_ART_NAMES.length, 67);
+  for (const m of BESTIARY_MONSTERS) {
+    assert.equal(hasMonsterArt(m.name), true, `Missing custom art for bestiary monster: ${m.name}`);
+  }
+  for (const m of MOB_TYPES) {
+    assert.equal(hasMonsterArt(m.name), true, `Missing custom art for mob type: ${m.name}`);
+  }
 });
 
 test('enhanced autoEquipBestGear honors class stat weights, weapon affinity, and returns upgradedSlots', () => {
@@ -900,8 +972,8 @@ test('canAwakenClass enforces permanent class lock after awakening', () => {
   assert.equal(hiddenLocked.allowed, false);
 });
 
-test('applyDeathLevelPenalty deducts 5 levels cleanly while preserving breakthroughTier and flooring at Lv.1', () => {
-  assert.equal(DEATH_LEVEL_PENALTY, 5);
+test('applyDeathLevelPenalty deducts 1 level cleanly while preserving breakthroughTier and flooring at Lv.1', () => {
+  assert.equal(DEATH_LEVEL_PENALTY, 1);
   const def = CLASS_DEFS.knight;
   const lv54Base = {
     baseMaxHp: def.baseHp + 53 * def.hpPerLv + 40,
@@ -911,11 +983,11 @@ test('applyDeathLevelPenalty deducts 5 levels cleanly while preserving breakthro
     baseSpeed: def.baseSpeed + 53 * def.speedPerLv,
   };
   const penalty54 = applyDeathLevelPenalty(54, lv54Base, 'knight', 5);
-  assert.equal(penalty54.newLevel, 49);
-  assert.equal(penalty54.droppedLevels, 5);
+  assert.equal(penalty54.newLevel, 53);
+  assert.equal(penalty54.droppedLevels, 1);
   assert.equal(penalty54.breakthroughTier, 5);
-  assert.equal(penalty54.baseMaxHp, lv54Base.baseMaxHp - 5 * def.hpPerLv);
-  assert.equal(penalty54.baseAtk, lv54Base.baseAtk - 5 * def.atkPerLv);
+  assert.equal(penalty54.baseMaxHp, lv54Base.baseMaxHp - def.hpPerLv);
+  assert.equal(penalty54.baseAtk, lv54Base.baseAtk - def.atkPerLv);
 
   const lv3Base = {
     baseMaxHp: def.baseHp + 2 * def.hpPerLv,
@@ -925,11 +997,22 @@ test('applyDeathLevelPenalty deducts 5 levels cleanly while preserving breakthro
     baseSpeed: def.baseSpeed + 2 * def.speedPerLv,
   };
   const penalty3 = applyDeathLevelPenalty(3, lv3Base, 'knight', 0);
-  assert.equal(penalty3.newLevel, 1);
-  assert.equal(penalty3.droppedLevels, 2);
+  assert.equal(penalty3.newLevel, 2);
+  assert.equal(penalty3.droppedLevels, 1);
   assert.equal(penalty3.breakthroughTier, 0);
-  assert.ok(penalty3.baseMaxHp >= def.baseHp);
-  assert.ok(penalty3.baseAtk >= def.baseAtk);
+
+  const lv1Base = {
+    baseMaxHp: def.baseHp,
+    baseMaxMp: def.baseMp,
+    baseAtk: def.baseAtk,
+    baseDef: def.baseDef,
+    baseSpeed: def.baseSpeed,
+  };
+  const penalty1 = applyDeathLevelPenalty(1, lv1Base, 'knight', 0);
+  assert.equal(penalty1.newLevel, 1);
+  assert.equal(penalty1.droppedLevels, 0);
+  assert.ok(penalty1.baseMaxHp >= def.baseHp);
+  assert.ok(penalty1.baseAtk >= def.baseAtk);
 });
 
 test('resolveWeatherForWorldAndTime switches weather by time-of-day/worldId and applies speed/crit/fire modifiers', () => {
@@ -1252,6 +1335,301 @@ test('semver comparator, Simplified Chinese release history, and native-only upd
   assert.equal(webCheckResult, null);
 });
 
+test('daily check-in grants distinct rotating 7-day items + 1 level EXP every 24h and isolates per singleplayer world', () => {
+  const baseTime = 1_700_000_000_000;
+  let acc = createDefaultAccountData('sp_checkin_u1', '旅者', 'singleplayer');
 
+  // 1. Online mode and dungeon world are strictly disallowed
+  const onlineDenied = claimDailyCheckInForAccount({
+    account: acc,
+    playMode: 'online',
+    worldId: 'world1',
+    currentPotions: 1,
+    potionCap: 5,
+    now: baseTime,
+  });
+  assert.equal(onlineDenied.ok, false);
+
+  const dungeonDenied = claimDailyCheckInForAccount({
+    account: acc,
+    playMode: 'singleplayer',
+    worldId: 'dungeon',
+    currentPotions: 1,
+    potionCap: 5,
+    now: baseTime,
+  });
+  assert.equal(dungeonDenied.ok, false);
+
+  // 2. Claim 7 consecutive days in world1 -> each day grants a distinct item label + expLevels = 1
+  const seenLabels = new Set<string>();
+  const expectedKinds = ['gold', 'potion', 'soulstone', 'material', 'material', 'skillbook', 'gear'];
+  for (let day = 0; day < 7; day++) {
+    const claimRes = claimDailyCheckInForAccount({
+      account: acc,
+      playMode: 'singleplayer',
+      worldId: 'world1',
+      currentPotions: 1,
+      potionCap: 5,
+      now: baseTime + day * DAILY_CHECKIN_COOLDOWN_MS,
+    });
+    assert.equal(claimRes.ok, true);
+    if (claimRes.ok) {
+      assert.equal(claimRes.reward.day, day + 1);
+      assert.equal(claimRes.reward.kind, expectedKinds[day]);
+      assert.equal(claimRes.reward.expLevels, 1);
+      assert.equal(claimRes.record.streakCount, day + 1);
+      seenLabels.add(claimRes.reward.label);
+      acc = claimRes.nextAccount;
+    }
+  }
+  assert.equal(seenLabels.size, 7);
+  assert.ok(acc.soulStones >= 2);
+
+  // 3. Re-claiming in world1 before 24h must fail with remaining cooldown
+  const w1TooEarly = claimDailyCheckInForAccount({
+    account: acc,
+    playMode: 'singleplayer',
+    worldId: 'world1',
+    currentPotions: 2,
+    potionCap: 5,
+    now: baseTime + 6 * DAILY_CHECKIN_COOLDOWN_MS + 60 * 60 * 1000,
+  });
+  assert.equal(w1TooEarly.ok, false);
+  if (!w1TooEarly.ok) {
+    assert.equal(w1TooEarly.remainingMs, DAILY_CHECKIN_COOLDOWN_MS - 60 * 60 * 1000);
+    assert.equal(formatCheckInCooldown(3_661_000), '01:01:01');
+  }
+
+  // 4. Independent per-world tracking: world2 and grand_city remain on Day 1 and claimable right away!
+  assert.equal(getDailyCheckInStatus(acc, 'singleplayer', 'world2', baseTime + 1000).canClaim, true);
+  assert.equal(getDailyCheckInStatus(acc, 'singleplayer', 'grand_city', baseTime + 1000).canClaim, true);
+
+  const w2Day1 = claimDailyCheckInForAccount({
+    account: acc,
+    playMode: 'singleplayer',
+    worldId: 'world2',
+    currentPotions: 5,
+    potionCap: 5,
+    now: baseTime + 5000,
+  });
+  assert.equal(w2Day1.ok, true);
+  if (w2Day1.ok) {
+    assert.equal(w2Day1.reward.kind, 'gold');
+    acc = w2Day1.nextAccount;
+  }
+
+  // Full potions cap on Day 2 falls back to gold cleanly
+  const w2Day2FullPots = claimDailyCheckInForAccount({
+    account: acc,
+    playMode: 'singleplayer',
+    worldId: 'world2',
+    currentPotions: 5,
+    potionCap: 5,
+    now: baseTime + DAILY_CHECKIN_COOLDOWN_MS + 5000,
+  });
+  assert.equal(w2Day2FullPots.ok, true);
+  if (w2Day2FullPots.ok) {
+    assert.equal(w2Day2FullPots.reward.kind, 'gold');
+    acc = w2Day2FullPots.nextAccount;
+  }
+
+  // 5. Account persistence roundtrip preserves dailyCheckIns cleanly; online sanitization strips it
+  const exported = exportAccountJson(acc);
+  const imported = importAccountJson(exported, 'sp_checkin_u1', '旅者');
+  assert.equal(imported.dailyCheckIns?.world1?.streakCount, 7);
+  assert.equal(imported.dailyCheckIns?.world2?.streakCount, 2);
+  assert.equal(imported.dailyCheckIns?.grand_city, undefined);
+
+  const onlineSanitized = sanitizeAccountData({ ...acc, mode: 'online' }, 'u_on', '联机');
+  assert.deepEqual(onlineSanitized.dailyCheckIns, {});
+});
+
+test('storm_archmage features long-range projectile/AoE castDistance and high burst multipliers', () => {
+  const storm = CLASS_DEFS.storm_archmage;
+  assert.ok(storm.baseAtk >= 13);
+  assert.ok(storm.skillQ.range >= 700);
+  assert.ok((storm.skillQ.explodeRadius ?? 0) >= 140);
+  assert.ok((storm.skillE.castDistance ?? 0) >= 450);
+  assert.ok(storm.skills[2].range >= 700);
+  assert.ok((storm.skills[3].castDistance ?? 0) >= 500);
+  assert.ok(storm.skills[3].powerMult >= 4.5);
+});
+
+test('computeAutoAimAngle respects boss_first, lowest_hp_pct, lowest_hp, and elite_first priorities', () => {
+  const nearMob = { x: 80, y: 0, hp: 90, maxHp: 100, isElite: false }; // angle 0
+  const lowPctMob = { x: 0, y: 150, hp: 30, maxHp: 200, isElite: false }; // 15% HP, angle +PI/2
+  const lowAbsMob = { x: -170, y: 0, hp: 20, maxHp: 40, isElite: false }; // 50% HP, 20 HP, angle PI
+  const eliteMob = { x: 0, y: -160, hp: 400, maxHp: 500, isElite: true }; // angle -PI/2
+  const boss = { x: 200, y: 200, hp: 5000, maxHp: 10000, isBoss: true }; // angle PI/4
+
+  const mobs = [nearMob, lowPctMob, lowAbsMob, eliteMob];
+
+  // nearest -> nearMob (0)
+  assert.ok(Math.abs(computeAutoAimAngle(0, 0, 0, 400, mobs, boss, 'nearest') - 0) < 1e-6);
+
+  // boss_first -> boss (PI/4)
+  assert.ok(
+    Math.abs(computeAutoAimAngle(0, 0, 0, 400, mobs, boss, 'boss_first') - Math.PI / 4) < 1e-6
+  );
+
+  // lowest_hp_pct -> lowPctMob (PI/2, 15% < 50%)
+  assert.ok(
+    Math.abs(computeAutoAimAngle(0, 0, 0, 400, mobs, boss, 'lowest_hp_pct') - Math.PI / 2) < 1e-6
+  );
+
+  // lowest_hp -> lowAbsMob (PI, 20 < 30)
+  assert.ok(
+    Math.abs(computeAutoAimAngle(0, 0, 0, 400, mobs, boss, 'lowest_hp') - Math.PI) < 1e-6
+  );
+
+  // elite_first -> eliteMob (-PI/2)
+  assert.ok(
+    Math.abs(computeAutoAimAngle(0, 0, 0, 400, mobs, boss, 'elite_first') - -Math.PI / 2) < 1e-6
+  );
+});
+
+test('rebindKeybinding swaps conflicting keys, normalizes Space/letters, and blocks WASD/Escape', () => {
+  const r1 = rebindKeybinding(DEFAULT_KEYBINDINGS, 'skill1', 'u', 'KeyU');
+  assert.equal(r1.ok, true);
+  if (r1.ok) {
+    assert.equal(r1.next.skill1, 'U');
+    assert.equal(r1.swappedWith, undefined);
+  }
+
+  // Rebinding skill1 to 'E' (used by skill2) swaps cleanly
+  const r2 = rebindKeybinding(DEFAULT_KEYBINDINGS, 'skill1', 'e', 'KeyE');
+  assert.equal(r2.ok, true);
+  if (r2.ok) {
+    assert.equal(r2.next.skill1, 'E');
+    assert.equal(r2.next.skill2, 'Q');
+    assert.equal(r2.swappedWith, 'skill2');
+  }
+
+  // Spacebar normalizes cleanly
+  const rSpace = rebindKeybinding(DEFAULT_KEYBINDINGS, 'attack', ' ', 'Space');
+  assert.equal(rSpace.ok, true);
+  if (rSpace.ok) {
+    assert.equal(rSpace.next.attack, 'Space');
+    assert.equal(rSpace.next.dash, 'J');
+  }
+
+  // Movement & reserved keys rejected
+  assert.equal(rebindKeybinding(DEFAULT_KEYBINDINGS, 'skill1', 'w', 'KeyW').ok, false);
+  assert.equal(rebindKeybinding(DEFAULT_KEYBINDINGS, 'skill1', 'ArrowUp').ok, false);
+  assert.equal(rebindKeybinding(DEFAULT_KEYBINDINGS, 'skill1', 'Escape').ok, false);
+  assert.equal(rebindKeybinding(DEFAULT_KEYBINDINGS, 'skill1', 'Enter').ok, false);
+  assert.equal(normalizeEventKeyToken(' ', 'Space'), 'Space');
+});
+
+test('sanitizeGameSettings migrates legacy settings and deduplicates keybindings', () => {
+  const legacy = sanitizeGameSettings({ muted: true, sfxVolume: 0.4 });
+  assert.equal(legacy.muted, true);
+  assert.equal(legacy.sfxVolume, 0.4);
+  assert.equal(legacy.targetPriority, DEFAULT_SETTINGS.targetPriority);
+  assert.equal(legacy.autoAimEnabled, true);
+  assert.equal(legacy.screenShake, true);
+  assert.equal(legacy.showDamageNumbers, true);
+  assert.deepEqual(legacy.keybindings, DEFAULT_KEYBINDINGS);
+
+  const dup = sanitizeGameSettings({
+    targetPriority: 'boss_first',
+    keybindings: { skill1: 'q', skill2: 'q', attack: 'W' },
+  });
+  assert.equal(dup.targetPriority, 'boss_first');
+  assert.equal(dup.keybindings.skill1, 'Q');
+  assert.notEqual(dup.keybindings.skill2, 'Q');
+  assert.notEqual(dup.keybindings.attack, 'W');
+  const uniqueKeys = new Set(Object.values(dup.keybindings));
+  assert.equal(uniqueKeys.size, Object.keys(DEFAULT_KEYBINDINGS).length);
+});
+
+test('tightened NPC and signpost hitboxes avoid blocking basic attacks nearby', () => {
+  assert.ok(getSignpostInteractRadius(false) <= 60);
+  assert.ok(getSignpostInteractRadius(true) <= 75);
+  assert.ok(getNpcInteractRadius(false) <= 70);
+  assert.ok(getNpcInteractRadius(true) <= 85);
+  const desk = getCanvasTapInteractConfig(false);
+  const touch = getCanvasTapInteractConfig(true);
+  assert.ok(desk.tapHitRadius <= 32 && desk.maxPlayerReach <= 95);
+  assert.ok(touch.tapHitRadius <= 40 && touch.maxPlayerReach <= 115);
+});
+
+test('stepDropBouncePhysics simulates upward arc, multi-bounce settling, and wall deflection cleanly', () => {
+  const drop = {
+    x: 100,
+    y: 100,
+    vx: 60,
+    vy: 30,
+    z: 5,
+    vz: 210,
+    settled: false,
+    bounceCount: 0,
+    spawnAge: 0,
+    landPulse: 0,
+  };
+
+  // Initial upward launch raises z above 5
+  stepDropBouncePhysics(drop, 0.05);
+  assert.ok(drop.z > 5);
+  assert.ok(drop.x > 100 && drop.y > 100);
+  assert.equal(drop.settled, false);
+
+  // Step forward until ground bounce and eventual settle
+  let sawBounce = false;
+  for (let i = 0; i < 120; i++) {
+    const res = stepDropBouncePhysics(drop, 0.03);
+    if (res.bounced) sawBounce = true;
+  }
+  assert.equal(sawBounce, true);
+  assert.equal(drop.settled, true);
+  assert.equal(drop.z, 0);
+  assert.equal(drop.vz, 0);
+  assert.ok((drop.bounceCount ?? 0) >= 1 && (drop.bounceCount ?? 0) <= 3);
+  assert.ok((drop.spawnAge ?? 0) > DROP_MAGNET_DELAY);
+
+  // Wall collision guard prevents loot from entering blocked tiles
+  const blockedDrop = { x: 50, y: 50, vx: 100, vy: 0, z: 10, vz: 100, settled: false };
+  stepDropBouncePhysics(blockedDrop, 0.04, (nx) => nx < 52);
+  assert.ok(blockedDrop.x <= 50);
+  assert.ok((blockedDrop.vx ?? 0) < 0);
+});
+
+test('getDropVisualProfile scales light beams and sparkles across loot kinds and rarities', () => {
+  const gold = getDropVisualProfile('gold');
+  const commonMat = getDropVisualProfile('material', 'common');
+  const epicMat = getDropVisualProfile('material', 'epic');
+  const rareGear = getDropVisualProfile('gear', 'rare');
+  const legGear = getDropVisualProfile('gear', 'legendary');
+  const soul = getDropVisualProfile('soulstone');
+
+  assert.equal(gold.hasLightBeam, false);
+  assert.equal(commonMat.hasLightBeam, false);
+  assert.equal(epicMat.hasLightBeam, true);
+  assert.equal(rareGear.hasLightBeam, true);
+  assert.equal(legGear.hasLightBeam, true);
+  assert.equal(legGear.hasOrbitSparkles, true);
+  assert.equal(soul.hasLightBeam, true);
+  assert.ok(legGear.beamHeight > rareGear.beamHeight);
+  assert.ok(legGear.burstCount > gold.burstCount);
+});
+
+test('formatHpCompact and getMobNameplateMetrics provide consistent readable nameplate metrics for all mobs', () => {
+  assert.equal(formatHpCompact(45), '45');
+  assert.equal(formatHpCompact(9999), '9999');
+  assert.equal(formatHpCompact(15000), '1.5万');
+  assert.equal(formatHpCompact(125000000), '1.3亿');
+
+  const fullNormal = getMobNameplateMetrics({ r: 12, hp: 50, maxHp: 50, isElite: false });
+  assert.equal(fullNormal.hpRatio, 1);
+  assert.equal(fullNormal.hpText, '50/50');
+  assert.ok(fullNormal.barW >= 52);
+  assert.ok(fullNormal.topOffset >= 38);
+
+  const damagedHighHp = getMobNameplateMetrics({ r: 17, hp: 14200, maxHp: 28000, isElite: true });
+  assert.equal(damagedHighHp.hpText, '1.4万/2.8万');
+  assert.ok(damagedHighHp.hpRatio > 0.5 && damagedHighHp.hpRatio < 0.52);
+  assert.ok(damagedHighHp.barW >= 62);
+  assert.ok(damagedHighHp.topOffset > fullNormal.topOffset);
+});
 
 

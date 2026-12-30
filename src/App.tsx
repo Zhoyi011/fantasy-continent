@@ -7,6 +7,7 @@ import { BlacksmithModal } from './components/BlacksmithModal';
 import { ChangelogModal } from './components/ChangelogModal';
 import { ClientDownloadModal } from './components/ClientDownloadModal';
 import { ClientUpdateModal } from './components/ClientUpdateModal';
+import { DailyCheckInModal } from './components/DailyCheckInModal';
 import { DungeonModal } from './components/DungeonModal';
 import { HUD } from './components/HUD';
 import { InventoryModal } from './components/InventoryModal';
@@ -20,6 +21,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { ShopModal } from './components/ShopModal';
 import { SocialModal } from './components/SocialModal';
 import { TalentModal } from './components/TalentModal';
+import { TradeModal } from './components/TradeModal';
 import { UpgradeModal } from './components/UpgradeModal';
 import { WorldMapModal } from './components/WorldMapModal';
 import { GameEngine } from './engine/GameEngine';
@@ -35,6 +37,8 @@ import {
 } from './services/platform';
 import {
   CLASS_DEFS,
+  DEFAULT_KEYBINDINGS,
+  DEFAULT_SETTINGS,
   expNeeded,
   getTimeOfDay,
   resolveWeatherForWorldAndTime,
@@ -50,8 +54,11 @@ import type {
   SaveSlotId,
   SyncStatus,
   TalentId,
+  TradeSession,
+  WeatherKind,
 } from './game/types';
 import { useMobileControls } from './hooks/useMobileControls';
+import { usePwaUpdate } from './hooks/usePwaUpdate';
 import {
   getOrCreateOnlineDeviceUid,
   loadAndMergeCloudAccount,
@@ -68,6 +75,7 @@ import {
   type PeerRoomRole,
   type RoomPlayerPayload,
 } from './services/peerRoom';
+import { configurePwaUpdateHandlers } from './services/pwaRegister';
 
 type MenuSubModal = 'none' | 'slots' | 'room' | 'talents' | 'bestiary' | 'auth' | 'settings';
 
@@ -140,6 +148,13 @@ const INITIAL_HUD: HudSnapshot = {
   nearInteract: null,
   nearSignpost: null,
   muted: false,
+  showFps: DEFAULT_SETTINGS.showFps,
+  fps: null,
+  frameMs: null,
+  graphicsPreset: DEFAULT_SETTINGS.graphicsPreset,
+  targetPriority: DEFAULT_SETTINGS.targetPriority,
+  autoAimEnabled: DEFAULT_SETTINGS.autoAimEnabled,
+  keybindings: { ...DEFAULT_KEYBINDINGS },
   shopOpen: false,
   questOpen: false,
   inventoryOpen: false,
@@ -152,6 +167,9 @@ const INITIAL_HUD: HudSnapshot = {
   worldMapOpen: false,
   dungeonOpen: false,
   socialOpen: false,
+  checkInOpen: false,
+  dailyCheckIns: {},
+  canClaimDailyCheckIn: false,
   shopPrices: {},
   armorStock: [],
   equipped: { weapon: null, armor: null, accessory: null },
@@ -167,6 +185,7 @@ const INITIAL_HUD: HudSnapshot = {
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const threeMountRef = useRef<HTMLDivElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<GameEngine | null>(null);
   const hitFlashRef = useRef<HTMLDivElement | null>(null);
@@ -182,6 +201,7 @@ export default function App() {
   );
   const accountRef = useRef<AccountData>(account);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('local');
+  const cloudSyncSeqRef = useRef<number>(0);
   const [menuModal, setMenuModal] = useState<MenuSubModal>('none');
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -193,6 +213,13 @@ export default function App() {
   const [roomRole, setRoomRole] = useState<PeerRoomRole>(null);
   const [roomMembers, setRoomMembers] = useState<RoomPlayerPayload[]>([]);
   const [roomParty, setRoomParty] = useState<PartyState | null>(null);
+  const [activeTrade, setActiveTrade] = useState<TradeSession | null>(null);
+  const activeTradeIdRef = useRef<string | null>(null);
+  const [pendingTradeInvite, setPendingTradeInvite] = useState<{
+    tradeId: string;
+    fromUid: string;
+    fromName: string;
+  } | null>(null);
   const [onlineBanner, setOnlineBanner] = useState<{ level: 'ok' | 'warn'; text: string } | null>(null);
   const onlineBannerTimerRef = useRef<number | null>(null);
 
@@ -205,10 +232,14 @@ export default function App() {
   const dismissedUpdateVersionRef = useRef<string | null>(null);
   const lastUpdateCheckAtRef = useRef<number>(0);
 
+  const pwaUpdate = usePwaUpdate();
+  const hudStartedRef = useRef<boolean>(false);
+
   const {
     isCompactViewport,
     isPortrait,
     viewportW,
+    viewportH,
     touchMode,
     setTouchMode,
     showTouchControls,
@@ -236,6 +267,34 @@ export default function App() {
     }, 2800);
   };
 
+  const syncSingleplayerCloud = async (
+    targetAccount: AccountData,
+    targetUser: AuthUserInfo,
+    notifyOnError = false
+  ): Promise<SyncStatus> => {
+    const seq = ++cloudSyncSeqRef.current;
+    setSyncStatus('syncing');
+    try {
+      const nextStatus = await syncAccountToCloud(targetAccount, targetUser);
+      if (cloudSyncSeqRef.current === seq && playModeRef.current === 'singleplayer') {
+        setSyncStatus(nextStatus);
+      }
+      if (notifyOnError && nextStatus === 'error') {
+        showOnlineNotice('warn', '云端同步未完成，当前进度已安全保存在本地');
+      }
+      return nextStatus;
+    } catch (error) {
+      console.warn('[CloudSync] 云端存档同步异常，已安全回退为本地保护模式:', error);
+      if (cloudSyncSeqRef.current === seq && playModeRef.current === 'singleplayer') {
+        setSyncStatus('error');
+      }
+      if (notifyOnError) {
+        showOnlineNotice('warn', '云端同步异常，当前进度已安全保存在本地');
+      }
+      return 'error';
+    }
+  };
+
   // Mount Canvas 2D GameEngine once
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -257,21 +316,25 @@ export default function App() {
             const onlineAcc: AccountData = { ...nextAccount, uid: onlineUid, mode: 'online' };
             // Synchronously write pending recovery snapshot first in case browser closes mid-encryption
             saveAccountSyncForUnload(onlineAcc);
-            void saveOnlineRoomProfile(onlineAcc).then((res) => {
-              if (playModeRef.current === 'online') {
-                setSyncStatus(res.status);
-              }
-            });
+            void saveOnlineRoomProfile(onlineAcc)
+              .then((res) => {
+                if (playModeRef.current === 'online') {
+                  setSyncStatus(res.status);
+                }
+              })
+              .catch((error) => {
+                console.warn('[CloudSync] 联机加密档案自动保存异常，已保留本地恢复快照:', error);
+                if (playModeRef.current === 'online') {
+                  setSyncStatus('error');
+                }
+              });
             return;
           }
 
           saveAccountSyncForUnload({ ...nextAccount, mode: 'singleplayer' });
           const curUser = userRef.current;
           if (shouldCloudSync && !curUser.isGuest) {
-            setSyncStatus('syncing');
-            void syncAccountToCloud(nextAccount, curUser).then((st) => {
-              setSyncStatus(st);
-            });
+            void syncSingleplayerCloud(nextAccount, curUser, false);
           }
         },
         onHitFlash: (color, opacity) => {
@@ -289,11 +352,25 @@ export default function App() {
       });
 
       engineRef.current = engine;
+      if (threeMountRef.current) {
+        engine.setThreeMount(threeMountRef.current);
+      }
       const params = new URLSearchParams(window.location.search);
       const autostart = params.get('autostart') === '1';
       const qClass = params.get('class') as ClassId | null;
       const startClass: ClassId = qClass && qClass in CLASS_DEFS ? qClass : 'novice';
       engine.mount(initialAcc, autostart ? startClass : undefined);
+      const qTod = params.get('tod');
+      if (autostart && qTod !== null) {
+        const todNum = Number(qTod);
+        if (Number.isFinite(todNum)) {
+          engine.setCycleProgress(todNum);
+        }
+      }
+      const qWeather = params.get('weather') as WeatherKind | null;
+      if (autostart && qWeather) {
+        engine.setWeatherOverride(qWeather);
+      }
 
       return () => {
         if (hitFlashTimerRef.current !== null) {
@@ -308,6 +385,37 @@ export default function App() {
     } catch (err) {
       setBootError(err instanceof Error ? err.message : String(err));
     }
+  }, []);
+
+  // Sync hud.started to ref and register safe PWA save-preserving reload hooks
+  useEffect(() => {
+    hudStartedRef.current = hud.started;
+  }, [hud.started]);
+
+  useEffect(() => {
+    return configurePwaUpdateHandlers({
+      onBeforeReload: () => {
+        const engine = engineRef.current;
+        if (engine && hudStartedRef.current) {
+          engine.saveCurrentSlot(true, false);
+          return;
+        }
+        const curMode = playModeRef.current;
+        const curUser = userRef.current;
+        const resolvedUid =
+          curMode === 'online'
+            ? curUser.isGuest
+              ? onlineDeviceUidRef.current
+              : curUser.uid
+            : accountRef.current.uid;
+        saveAccountSyncForUnload({
+          ...accountRef.current,
+          uid: resolvedUid,
+          mode: curMode,
+        });
+      },
+      canAutoReload: () => !hudStartedRef.current,
+    });
   }, []);
 
   // Emergency synchronous flush on unexpected tab close, refresh, or mobile backgrounding
@@ -432,15 +540,33 @@ export default function App() {
       }
 
       if (!nextUser.isGuest) {
+        const seq = ++cloudSyncSeqRef.current;
         setSyncStatus('syncing');
-        const { account: merged, status } = await loadAndMergeCloudAccount(nextUser);
-        if (!active || playModeRef.current !== 'singleplayer') return;
-        setAccount(merged);
-        setSyncStatus(status);
-        engineRef.current?.setPlayMode('singleplayer');
-        engineRef.current?.setAccount(merged);
-        engineRef.current?.setIdentity(merged.uid, merged.displayName);
+        try {
+          const { account: merged, status } = await loadAndMergeCloudAccount(nextUser);
+          if (!active || playModeRef.current !== 'singleplayer') return;
+          setAccount(merged);
+          if (cloudSyncSeqRef.current === seq) {
+            setSyncStatus(status);
+          }
+          engineRef.current?.setPlayMode('singleplayer');
+          engineRef.current?.setAccount(merged);
+          engineRef.current?.setIdentity(merged.uid, merged.displayName);
+        } catch (error) {
+          console.warn('[CloudSync] 登录后云端存档读取异常，已自动回退本地存档:', error);
+          if (!active || playModeRef.current !== 'singleplayer') return;
+          const fallbackAcc = loadLocalAccount(nextUser.uid, nextUser.displayName, 'singleplayer');
+          setAccount(fallbackAcc);
+          if (cloudSyncSeqRef.current === seq) {
+            setSyncStatus('error');
+          }
+          engineRef.current?.setPlayMode('singleplayer');
+          engineRef.current?.setAccount(fallbackAcc);
+          engineRef.current?.setIdentity(fallbackAcc.uid, fallbackAcc.displayName);
+          showOnlineNotice('warn', '云端存档读取受限，已切换为本地离线存档继续游玩');
+        }
       } else {
+        cloudSyncSeqRef.current += 1;
         const guestAcc = loadLocalAccount(GUEST_USER.uid, GUEST_USER.displayName, 'singleplayer');
         setAccount(guestAcc);
         setSyncStatus('local');
@@ -483,16 +609,58 @@ export default function App() {
         engineRef.current?.receiveWorldSyncRequest(ev.mapKey);
       } else if (ev.type === 'entity_hit') {
         engineRef.current?.receiveEntityHit(ev);
+      } else if (ev.type === 'entity_damage') {
+        engineRef.current?.receiveEntityDamage(ev);
       } else if (ev.type === 'world_action') {
         engineRef.current?.receiveWorldAction(ev);
+      } else if (ev.type === 'player_vfx') {
+        engineRef.current?.receivePlayerVfx(ev);
       } else if (ev.type === 'world_kill') {
         engineRef.current?.receiveWorldKill(ev);
+      } else if (ev.type === 'trade_invite') {
+        setPendingTradeInvite({
+          tradeId: ev.tradeId,
+          fromUid: ev.fromUid,
+          fromName: ev.fromName,
+        });
+        showOnlineNotice('ok', `🤝 收到来自【${ev.fromName}】的面对面交易邀请`);
+      } else if (ev.type === 'trade_state') {
+        if (ev.trade.status === 'active') {
+          const isNewSession = activeTradeIdRef.current !== ev.trade.id;
+          activeTradeIdRef.current = ev.trade.id;
+          setPendingTradeInvite(null);
+          setActiveTrade(ev.trade);
+          if (isNewSession) {
+            engineRef.current?.closeAllModals();
+            engineRef.current?.setTradeModalOpen(true);
+          }
+        } else {
+          setPendingTradeInvite((prev) => (prev?.tradeId === ev.trade.id ? null : prev));
+          if (activeTradeIdRef.current === ev.trade.id) {
+            activeTradeIdRef.current = null;
+            setActiveTrade(null);
+            engineRef.current?.setTradeModalOpen(false);
+          }
+          if (ev.trade.status === 'cancelled') {
+            showOnlineNotice('warn', '面对面交易已取消');
+          }
+        }
+      } else if (ev.type === 'trade_executed') {
+        engineRef.current?.applyExecutedTrade(ev.give, ev.receive, ev.peerName);
+        activeTradeIdRef.current = null;
+        setPendingTradeInvite(null);
+        setActiveTrade(null);
+        engineRef.current?.setTradeModalOpen(false);
       } else if (ev.type === 'room_closed') {
         setRoomConnected(false);
         setRoomRole(null);
         setRoomCode(null);
         setRoomMembers([]);
         setRoomParty(null);
+        activeTradeIdRef.current = null;
+        setActiveTrade(null);
+        setPendingTradeInvite(null);
+        engineRef.current?.setTradeModalOpen(false);
         engineRef.current?.setMultiplayerState({ party: null });
         engineRef.current?.setRoomMembers([]);
         engineRef.current?.returnToMainMenu();
@@ -503,6 +671,10 @@ export default function App() {
         setRoomCode(null);
         setRoomMembers([]);
         setRoomParty(null);
+        activeTradeIdRef.current = null;
+        setActiveTrade(null);
+        setPendingTradeInvite(null);
+        engineRef.current?.setTradeModalOpen(false);
         engineRef.current?.setMultiplayerState({ party: null });
         engineRef.current?.setRoomMembers([]);
       } else if (ev.type === 'notice') {
@@ -550,28 +722,46 @@ export default function App() {
 
     const curUser = userRef.current;
     if (nextMode === 'online') {
+      cloudSyncSeqRef.current += 1;
       const onlineUid = curUser.isGuest ? onlineDeviceUidRef.current : curUser.uid;
-      const loaded = await loadOnlineRoomProfile(onlineUid, curUser.displayName);
-      if (playModeRef.current !== 'online') return;
-      setAccount(loaded.account);
-      setSyncStatus(loaded.status);
-      engineRef.current?.setPlayMode('online');
-      engineRef.current?.setAccount(loaded.account);
-      engineRef.current?.setIdentity(loaded.account.uid, loaded.account.displayName);
+      try {
+        const loaded = await loadOnlineRoomProfile(onlineUid, curUser.displayName);
+        if (playModeRef.current !== 'online') return;
+        setAccount(loaded.account);
+        setSyncStatus(loaded.status);
+        engineRef.current?.setPlayMode('online');
+        engineRef.current?.setAccount(loaded.account);
+        engineRef.current?.setIdentity(loaded.account.uid, loaded.account.displayName);
+      } catch (error) {
+        console.warn('[CloudSync] 联机档案加载异常，已创建安全离线配置:', error);
+        if (playModeRef.current !== 'online') return;
+        setSyncStatus('error');
+        showOnlineNotice('warn', '联机档案读取异常，已启用本地安全模式');
+      }
     } else {
       let spAcc: AccountData;
       let spStatus: SyncStatus = 'local';
+      const seq = ++cloudSyncSeqRef.current;
       if (curUser.isGuest) {
         spAcc = loadLocalAccount(GUEST_USER.uid, GUEST_USER.displayName, 'singleplayer');
       } else {
         setSyncStatus('syncing');
-        const res = await loadAndMergeCloudAccount(curUser);
-        spAcc = res.account;
-        spStatus = res.status;
+        try {
+          const res = await loadAndMergeCloudAccount(curUser);
+          spAcc = res.account;
+          spStatus = res.status;
+        } catch (error) {
+          console.warn('[CloudSync] 切换单机模式拉取云端存档失败，已回退本地存档:', error);
+          spAcc = loadLocalAccount(curUser.uid, curUser.displayName, 'singleplayer');
+          spStatus = 'error';
+          showOnlineNotice('warn', '云端存档同步异常，已安全切换为本地离线存档');
+        }
       }
       if (playModeRef.current !== 'singleplayer') return;
       setAccount(spAcc);
-      setSyncStatus(spStatus);
+      if (cloudSyncSeqRef.current === seq) {
+        setSyncStatus(spStatus);
+      }
       engineRef.current?.setPlayMode('singleplayer');
       engineRef.current?.setAccount(spAcc);
       engineRef.current?.setIdentity(spAcc.uid, spAcc.displayName);
@@ -596,7 +786,7 @@ export default function App() {
       id: sessionUid,
       name: params.playerName,
       classType: startClass,
-      worldId: existingSlot?.worldId ?? 'world1',
+      worldId: existingSlot?.worldId === 'dungeon' ? 'grand_city' : (existingSlot?.worldId ?? 'world1'),
       dungeonFloor: null,
       level: existingSlot?.level ?? 1,
       x: spawnX,
@@ -666,7 +856,7 @@ export default function App() {
       id: sessionUid,
       name: params.playerName,
       classType: startClass,
-      worldId: existingSlot?.worldId ?? 'world1',
+      worldId: existingSlot?.worldId === 'dungeon' ? 'grand_city' : (existingSlot?.worldId ?? 'world1'),
       dungeonFloor: null,
       level: existingSlot?.level ?? 1,
       x: spawnX,
@@ -719,6 +909,10 @@ export default function App() {
 
   const handleLeaveRoomAndReturn = () => {
     setMenuModal('none');
+    activeTradeIdRef.current = null;
+    setActiveTrade(null);
+    setPendingTradeInvite(null);
+    engineRef.current?.setTradeModalOpen(false);
     engineRef.current?.returnToMainMenu();
     peerRoomClient.leaveRoom();
     setRoomConnected(false);
@@ -769,9 +963,7 @@ export default function App() {
     if (playModeRef.current === 'online') return;
     const latest = engineRef.current?.getAccount() ?? account;
     if (userRef.current.isGuest) return;
-    setSyncStatus('syncing');
-    const st = await syncAccountToCloud(latest, userRef.current);
-    setSyncStatus(st);
+    await syncSingleplayerCloud(latest, userRef.current, true);
   };
 
   const handleSaveAndSyncInPause = async () => {
@@ -781,14 +973,22 @@ export default function App() {
     if (playModeRef.current === 'online') {
       const curUser = userRef.current;
       const onlineUid = curUser.isGuest ? onlineDeviceUidRef.current : curUser.uid;
-      const res = await saveOnlineRoomProfile({ ...latest, uid: onlineUid, mode: 'online' });
-      setSyncStatus(res.status);
+      try {
+        const res = await saveOnlineRoomProfile({ ...latest, uid: onlineUid, mode: 'online' });
+        if (playModeRef.current === 'online') {
+          setSyncStatus(res.status);
+        }
+      } catch (error) {
+        console.warn('[CloudSync] 暂停保存联机加密档案异常，已保留恢复快照:', error);
+        if (playModeRef.current === 'online') {
+          setSyncStatus('error');
+        }
+        showOnlineNotice('warn', '联机档案加密保存异常，已写入本地恢复快照');
+      }
       return;
     }
     if (!userRef.current.isGuest) {
-      setSyncStatus('syncing');
-      const st = await syncAccountToCloud(latest, userRef.current);
-      setSyncStatus(st);
+      await syncSingleplayerCloud(latest, userRef.current, true);
     }
   };
 
@@ -819,14 +1019,117 @@ export default function App() {
     hud.upgraderOpen ||
     hud.worldMapOpen ||
     hud.dungeonOpen ||
-    hud.socialOpen;
+    hud.socialOpen ||
+    hud.checkInOpen ||
+    Boolean(activeTrade);
+
+  const androidBackStateRef = useRef({
+    started: hud.started,
+    paused: hud.paused,
+    modalCoveringScreen,
+    menuModal,
+    activeTradeId: activeTrade?.id ?? null,
+    pendingTradeInviteId: pendingTradeInvite?.tradeId ?? null,
+    downloadOpen,
+    changelogOpen,
+    availableUpdateVersion: availableUpdate?.version ?? null,
+  });
+  androidBackStateRef.current = {
+    started: hud.started,
+    paused: hud.paused,
+    modalCoveringScreen,
+    menuModal,
+    activeTradeId: activeTrade?.id ?? null,
+    pendingTradeInviteId: pendingTradeInvite?.tradeId ?? null,
+    downloadOpen,
+    changelogOpen,
+    availableUpdateVersion: availableUpdate?.version ?? null,
+  };
+
+  // Intercept Capacitor Android hardware/gesture Back button to close modals or pause gameplay before exiting
+  useEffect(() => {
+    if (!isCapacitorNativeShell()) return;
+    let active = true;
+    let backHandle: { remove: () => Promise<void> } | null = null;
+
+    void import('@capacitor/app')
+      .then(async ({ App: CapApp }) => {
+        if (!active) return;
+        const handle = await CapApp.addListener('backButton', () => {
+          const s = androidBackStateRef.current;
+          if (s.availableUpdateVersion) {
+            dismissedUpdateVersionRef.current = s.availableUpdateVersion;
+            setAvailableUpdate(null);
+            return;
+          }
+          if (s.changelogOpen) {
+            setChangelogOpen(false);
+            return;
+          }
+          if (s.downloadOpen) {
+            setDownloadOpen(false);
+            return;
+          }
+          if (s.started) {
+            if (s.activeTradeId) {
+              peerRoomClient.cancelTrade(s.activeTradeId);
+              activeTradeIdRef.current = null;
+              setActiveTrade(null);
+              engineRef.current?.setTradeModalOpen(false);
+              return;
+            }
+            if (s.modalCoveringScreen) {
+              engineRef.current?.closeAllModals();
+              return;
+            }
+            if (s.pendingTradeInviteId) {
+              peerRoomClient.declineTrade(s.pendingTradeInviteId);
+              setPendingTradeInvite(null);
+              return;
+            }
+            if (s.paused) {
+              engineRef.current?.setPaused(false);
+              return;
+            }
+            engineRef.current?.setPaused(true);
+            return;
+          }
+          if (s.menuModal !== 'none') {
+            setMenuModal('none');
+            return;
+          }
+          void CapApp.exitApp();
+        });
+        if (!active) {
+          void handle.remove();
+        } else {
+          backHandle = handle;
+        }
+      })
+      .catch(() => {
+        // Ignore outside Capacitor runtime
+      });
+
+    return () => {
+      active = false;
+      if (backHandle) {
+        void backHandle.remove();
+      }
+    };
+  }, []);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#070b10]">
+      <div
+        ref={threeMountRef}
+        data-testid="three-stage-mount"
+        aria-hidden="true"
+        className="fixed inset-0 w-full h-full pointer-events-none"
+      />
       <canvas
         ref={canvasRef}
         data-testid="game-canvas"
-        className="block w-full h-full cursor-crosshair"
+        className="relative z-[1] block w-full h-full cursor-crosshair"
       />
 
       {/* Main Menu Lobby over live Canvas world */}
@@ -928,6 +1231,8 @@ export default function App() {
           isCompactViewport={isCompactViewport}
           isPortrait={isPortrait}
           viewportW={viewportW}
+          viewportH={viewportH}
+          tradeOpen={Boolean(activeTrade)}
           onlineConnected={roomConnected}
           partyCount={roomParty ? roomParty.members.length : roomMembers.length}
           inParty={Boolean(roomParty && roomParty.members.length > 0)}
@@ -942,6 +1247,7 @@ export default function App() {
           onEnterDungeonFloor={(floor) => engineRef.current?.enterDungeonFloor(floor)}
           onExitDungeon={() => engineRef.current?.exitDungeon()}
           onOpenSocial={() => engineRef.current?.openSocialModal(true)}
+          onOpenCheckIn={() => engineRef.current?.openCheckInModal(true)}
           onInteract={() => engineRef.current?.interact()}
           onToggleMute={() => engineRef.current?.toggleMute()}
           onManualSave={() => engineRef.current?.saveCurrentSlot(false, true)}
@@ -1093,8 +1399,80 @@ export default function App() {
           onJoinParty={() => peerRoomClient.joinParty()}
           onLeaveParty={() => peerRoomClient.leaveParty()}
           onSetExpShare={(ratio) => peerRoomClient.setPartyExpShare(ratio)}
+          onRequestTrade={(targetUid) => peerRoomClient.requestTrade(targetUid)}
           onOpenDungeon={() => engineRef.current?.openDungeonModal(true)}
           onLeaveRoom={handleLeaveRoomAndReturn}
+          onClose={() => engineRef.current?.closeAllModals()}
+        />
+      )}
+
+      {hud.started && activeTrade && engineRef.current && (
+        <TradeModal
+          trade={activeTrade}
+          selfUid={peerRoomClient.getSelfId() || account.uid}
+          inventoryPool={engineRef.current.getTradeInventoryPool()}
+          onUpdateOffer={(partial) => peerRoomClient.updateTradeOffer(activeTrade.id, partial)}
+          onToggleLock={() => peerRoomClient.toggleTradeLock(activeTrade.id)}
+          onConfirm={() => peerRoomClient.confirmTrade(activeTrade.id)}
+          onCancel={() => {
+            peerRoomClient.cancelTrade(activeTrade.id);
+            activeTradeIdRef.current = null;
+            setActiveTrade(null);
+            engineRef.current?.setTradeModalOpen(false);
+          }}
+        />
+      )}
+
+      {hud.started && pendingTradeInvite && !activeTrade && (
+        <div
+          data-testid="trade-invite-card"
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-40 w-[92vw] max-w-sm rounded-xl border-2 border-amber-400/75 bg-[#101927]/96 px-3.5 py-2.5 shadow-2xl flex items-center justify-between gap-3"
+        >
+          <div className="min-w-0">
+            <div className="text-xs font-extrabold text-amber-200 truncate">
+              🤝 交易邀请 · {pendingTradeInvite.fromName}
+            </div>
+            <div className="text-[11px] text-slate-300 mt-0.5 truncate">
+              请求与你开启面对面安全交易
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="accept-trade-invite-btn"
+              onClick={() => {
+                peerRoomClient.acceptTrade(pendingTradeInvite.tradeId);
+                setPendingTradeInvite(null);
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+            >
+              接受
+            </button>
+            <button
+              type="button"
+              data-testid="decline-trade-invite-btn"
+              onClick={() => {
+                peerRoomClient.declineTrade(pendingTradeInvite.tradeId);
+                setPendingTradeInvite(null);
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+            >
+              婉拒
+            </button>
+          </div>
+        </div>
+      )}
+
+      {hud.started && hud.playMode === 'singleplayer' && hud.checkInOpen && (
+        <DailyCheckInModal
+          playMode={playMode}
+          worldId={hud.worldId}
+          dailyCheckIns={hud.dailyCheckIns}
+          potions={hud.potions}
+          potionCap={hud.potionCap}
+          playerLevel={hud.level}
+          expForNextLevel={hud.expNeeded}
+          onClaim={() => engineRef.current?.claimDailyCheckIn()}
           onClose={() => engineRef.current?.closeAllModals()}
         />
       )}
@@ -1104,6 +1482,15 @@ export default function App() {
           syncStatus={syncStatus}
           playMode={playMode}
           roomCode={roomCode}
+          settings={account.settings}
+          touchMode={touchMode}
+          onTouchModeChange={setTouchMode}
+          onSettingsChange={handleSettingsChange}
+          onOpenDownload={() => setDownloadOpen(true)}
+          onOpenChangelog={() => setChangelogOpen(true)}
+          onCheckUpdate={() => void handleManualUpdateCheck()}
+          checkingUpdate={checkingUpdate}
+          updateCheckFeedback={updateCheckFeedback}
           onResume={() => engineRef.current?.setPaused(false)}
           onSaveAndSync={handleSaveAndSyncInPause}
           onOpenTalents={() => engineRef.current?.openTalentModal(true)}
@@ -1153,6 +1540,42 @@ export default function App() {
             setAvailableUpdate(null);
           }}
         />
+      )}
+
+      {!isNativeClientShell() && pwaUpdate.needReload && !pwaUpdate.bannerDismissed && (
+        <div
+          data-testid="pwa-update-ready-banner"
+          role="status"
+          aria-live="polite"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[68] w-[92vw] max-w-md rounded-xl border border-emerald-400/65 bg-[#0c1a1c]/96 px-3.5 py-2.5 shadow-2xl flex items-center justify-between gap-2.5"
+        >
+          <div className="min-w-0">
+            <div className="text-xs font-extrabold text-emerald-200 truncate">
+              ✨ 发现新版资源已就绪{pwaUpdate.remoteVersion ? ` (v${pwaUpdate.remoteVersion})` : ''}
+            </div>
+            <div className="text-[11px] text-slate-300 mt-0.5 truncate">
+              当前进度已安全保存，重启即可切换至最新版本
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="pwa-banner-apply-btn"
+              onClick={pwaUpdate.applyUpdateNow}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-black cursor-pointer"
+            >
+              立即更新
+            </button>
+            <button
+              type="button"
+              data-testid="pwa-banner-dismiss-btn"
+              onClick={pwaUpdate.dismissUpdateBanner}
+              className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer"
+            >
+              稍后
+            </button>
+          </div>
+        </div>
       )}
 
       <OfflineIndicator />

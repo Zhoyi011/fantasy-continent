@@ -1,11 +1,69 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { BookOpen, CheckCircle2, Trophy, X } from 'lucide-react';
 import {
   ACHIEVEMENT_DEFS,
   BESTIARY_MONSTERS,
   getAchievementMetricValue,
 } from '../game/rules';
+import { drawMonsterSprite } from '../engine/mobArt';
 import type { AccountData } from '../game/types';
+
+function MonsterPortrait({
+  name,
+  color,
+  discovered,
+}: {
+  name: string;
+  color: string;
+  discovered: boolean;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const cvs = canvasRef.current;
+    if (!cvs) return;
+    const ctx = cvs.getContext('2d');
+    if (!ctx) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const size = 64;
+    cvs.width = size * dpr;
+    cvs.height = size * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, size, size);
+
+    ctx.save();
+    ctx.translate(size / 2, size / 2 + 6);
+    drawMonsterSprite(ctx, {
+      name,
+      r: 13,
+      color,
+      phase: 0.4,
+      gameTime: 0.25,
+      facingAng: 0.15,
+      silhouette: !discovered,
+      scaleOverride: 1.12,
+    });
+    ctx.restore();
+  }, [name, color, discovered]);
+
+  return (
+    <div
+      className="relative w-16 h-16 rounded-xl border border-white/15 shrink-0 flex items-center justify-center overflow-hidden shadow-inner"
+      style={{
+        background: discovered
+          ? `radial-gradient(circle at 50% 42%, ${color}33, #0f172a 85%)`
+          : 'radial-gradient(circle at 50% 42%, #1e293b88, #020617 90%)',
+      }}
+    >
+      <canvas ref={canvasRef} className="w-16 h-16 block" />
+      {!discovered && (
+        <span className="absolute inset-0 flex items-center justify-center text-xs font-black text-slate-400/90 drop-shadow">
+          ?
+        </span>
+      )}
+    </div>
+  );
+}
 
 interface BestiaryModalProps {
   account: AccountData;
@@ -18,6 +76,17 @@ export function BestiaryModal({ account, onClose }: BestiaryModalProps) {
   const [tab, setTab] = useState<'bestiary' | 'achievements'>('bestiary');
   const [filter, setFilter] = useState<BestiaryFilter>('all');
   const unlockedSet = new Set(account.unlockedAchievements);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const totalKills = BESTIARY_MONSTERS.reduce(
     (acc, m) => acc + (account.bestiary[m.name] ?? 0),
@@ -133,16 +202,7 @@ export function BestiaryModal({ account, onClose }: BestiaryModalProps) {
                         : 'border-slate-800/70 bg-slate-900/35 opacity-65'
                     }`}
                   >
-                    <div
-                      className="w-11 h-11 rounded-full border-2 border-white/25 shrink-0 flex items-center justify-center shadow-inner"
-                      style={{
-                        backgroundColor: discovered ? m.color : '#1e293b',
-                      }}
-                    >
-                      <span className="text-xs font-black text-slate-950">
-                        {discovered ? m.name.slice(0, 1) : '?'}
-                      </span>
-                    </div>
+                    <MonsterPortrait name={m.name} color={m.color} discovered={discovered} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-sm font-bold text-slate-100">

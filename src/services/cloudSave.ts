@@ -1,6 +1,12 @@
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, isFirebaseConfigured, OperationType } from '../firebase';
-import { createDefaultAccountData, sanitizeAccountData } from '../game/rules';
+import {
+  createDefaultAccountData,
+  mergeDailyCheckInMaps,
+  sanitizeAccountData,
+  sanitizeDailyCheckInMap,
+  sanitizeGameSettings,
+} from '../game/rules';
 import type {
   AccountData,
   AuthUserInfo,
@@ -15,6 +21,7 @@ import {
   verifyOnlineAccountIntegrity,
   type EncryptedEnvelope,
 } from './cryptoSave';
+import { mergeStoredGraphicsPrefsIntoSettings } from './graphicsPrefs';
 
 const SINGLEPLAYER_STORAGE_PREFIX = 'fantasy_rpg_account_v1_';
 const ONLINE_STORAGE_PREFIX = 'fantasy_rpg_online_v2_';
@@ -45,6 +52,7 @@ export function loadLocalAccount(
     if (raw) {
       const acc = sanitizeAccountData(JSON.parse(raw), uid, displayName);
       acc.mode = 'singleplayer';
+      acc.settings = mergeStoredGraphicsPrefsIntoSettings(acc.settings);
       return acc;
     }
     if (uid === 'guest') {
@@ -99,7 +107,9 @@ export function loadLocalAccount(
   } catch {
     // Ignore storage read errors
   }
-  return createDefaultAccountData(uid, displayName, 'singleplayer');
+  const fallback = createDefaultAccountData(uid, displayName, 'singleplayer');
+  fallback.settings = mergeStoredGraphicsPrefsIntoSettings(fallback.settings);
+  return fallback;
 }
 
 export function saveLocalAccount(account: AccountData, modeOverride?: PlayMode): void {
@@ -367,6 +377,7 @@ export async function loadOnlineRoomProfile(
 
   if (mainAccount) {
     clearOnlinePendingIfNotNewer(onlineUid, mainUpdatedAt);
+    mainAccount.settings = mergeStoredGraphicsPrefsIntoSettings(mainAccount.settings);
     return {
       account: mainAccount,
       status: mainStatus,
@@ -374,6 +385,7 @@ export async function loadOnlineRoomProfile(
     };
   }
 
+  fallback.settings = mergeStoredGraphicsPrefsIntoSettings(fallback.settings);
   if (mainTampered) {
     return { account: fallback, status: 'error', hasProfile: false };
   }
@@ -442,6 +454,7 @@ export function mergeAccounts(cloud: AccountData, local: AccountData, user: Auth
     },
     bestiary: mergedBestiary,
     unlockedAchievements: Array.from(achSet).slice(0, 64),
+    dailyCheckIns: mergeDailyCheckInMaps(cloud.dailyCheckIns, local.dailyCheckIns),
     slots: {
       slot1: pickSlot('slot1'),
       slot2: pickSlot('slot2'),
@@ -457,6 +470,26 @@ function buildFirestorePayload(account: AccountData) {
     cleanBestiary[k] = Math.max(0, Math.floor(Number(v) || 0));
   }
 
+  const checkInBackup = sanitizeDailyCheckInMap(account.dailyCheckIns);
+  const hasCheckInBackup = Object.keys(checkInBackup).length > 0;
+  let mirroredCheckIns = false;
+  const attachBackup = (slot: SaveSlotData | null): SaveSlotData | null => {
+    if (!slot) return null;
+    if (hasCheckInBackup && !mirroredCheckIns) {
+      mirroredCheckIns = true;
+      return {
+        ...slot,
+        dailyCheckInsBackup: checkInBackup,
+      };
+    }
+    if ('dailyCheckInsBackup' in slot) {
+      const rest = { ...slot };
+      delete rest.dailyCheckInsBackup;
+      return rest;
+    }
+    return slot;
+  };
+
   return {
     uid: account.uid,
     displayName: (account.displayName || '冒险者').slice(0, 80),
@@ -471,16 +504,11 @@ function buildFirestorePayload(account: AccountData) {
     bestiary: cleanBestiary,
     unlockedAchievements: account.unlockedAchievements.slice(0, 64),
     slots: {
-      slot1: account.slots.slot1 ?? null,
-      slot2: account.slots.slot2 ?? null,
-      slot3: account.slots.slot3 ?? null,
+      slot1: attachBackup(account.slots.slot1 ?? null),
+      slot2: attachBackup(account.slots.slot2 ?? null),
+      slot3: attachBackup(account.slots.slot3 ?? null),
     },
-    settings: {
-      muted: Boolean(account.settings.muted),
-      bgmEnabled: Boolean(account.settings.bgmEnabled),
-      sfxVolume: Math.max(0, Math.min(1, Number(account.settings.sfxVolume) || 0)),
-      bgmVolume: Math.max(0, Math.min(1, Number(account.settings.bgmVolume) || 0)),
-    },
+    settings: sanitizeGameSettings(account.settings),
   };
 }
 
