@@ -8,6 +8,7 @@ import {
   computeSunWorldVector,
   PX_PER_UNIT,
 } from './math';
+import { getWorldSunBrightnessScale } from './portalProjectionLogic';
 import type { ProceduralTextureBank } from './ThreeTextures';
 
 const MAX_LOCAL_LIGHTS = 8;
@@ -27,11 +28,14 @@ interface LightCandidate {
 export class ThreeLighting {
   public readonly sunLight: THREE.DirectionalLight;
   public readonly rimLight: THREE.DirectionalLight;
+  public readonly bounceLight: THREE.DirectionalLight;
   public readonly hemiLight: THREE.HemisphereLight;
   public readonly sunWorldDir = new THREE.Vector3(0.4, 0.75, 0.45).normalize();
   public readonly sunScreenUv = new THREE.Vector2(0.8, 0.2);
 
   private readonly envRT: THREE.WebGLRenderTarget | null = null;
+  private lastFireShadowRes = 384;
+  private bounceActive = false;
   private readonly localLights: THREE.PointLight[] = [];
   private readonly candidatePool: LightCandidate[] = [];
   private readonly glowPoolMesh: THREE.InstancedMesh;
@@ -95,6 +99,13 @@ export class ThreeLighting {
     this.rimLight.castShadow = false;
     scene.add(this.rimLight);
     scene.add(this.rimLight.target);
+
+    // Secondary ground-bounce GI fill light (strictly enabled only when Ray Tracing mode is active)
+    this.bounceLight = new THREE.DirectionalLight(0xffcf91, 0);
+    this.bounceLight.castShadow = false;
+    this.bounceLight.visible = false;
+    scene.add(this.bounceLight);
+    scene.add(this.bounceLight.target);
 
     // Pooled dynamic PointLights for torches, altar, portals, boss, and fiery spells
     // Slot 0 is dedicated strictly to the nearest fire source (real 384x384 radial shadow casting)
@@ -169,6 +180,10 @@ export class ThreeLighting {
     return this.sunLight.castShadow ? this.lastShadowRes : 0;
   }
 
+  public isBounceLightActive(): boolean {
+    return this.bounceActive;
+  }
+
   public update(params: {
     scene: THREE.Scene;
     renderer: THREE.WebGLRenderer;
@@ -192,6 +207,8 @@ export class ThreeLighting {
     isSoftwareGl: boolean;
     maxLocalLights?: number;
     shadowMapMax?: 512 | 1024 | 2048;
+    rtShadowMapMax?: 512 | 1024 | 2048;
+    rayTracingActive?: boolean;
   }): void {
     const {
       scene,
@@ -211,6 +228,8 @@ export class ThreeLighting {
       isSoftwareGl,
       maxLocalLights = 4,
       shadowMapMax = isSoftwareGl ? 512 : 1024,
+      rtShadowMapMax = shadowMapMax,
+      rayTracingActive = false,
     } = params;
 
     const sunVec = computeSunWorldVector(sun, worldId);
@@ -220,13 +239,17 @@ export class ThreeLighting {
 
     // 1. Configure Shadow Map Resolution, Type, and Penumbra
     const shadowMode = quality.shadowQuality;
-    const wantDynamicShadow = shadowMode === 'directional' || shadowMode === 'soft_long';
+    const wantDynamicShadow =
+      shadowMode === 'directional' || shadowMode === 'soft_long' || (rayTracingActive && !isOff);
+    const effectiveShadowCap = rayTracingActive ? rtShadowMapMax : shadowMapMax;
     const rawTargetRes = !wantDynamicShadow
       ? 0
+      : rayTracingActive
+      ? 2048
       : shadowMode === 'soft_long' && (lightingLevel === 'high' || lightingLevel === 'cinematic')
       ? 2048
       : 1024;
-    const targetRes = !wantDynamicShadow ? 0 : Math.min(rawTargetRes, shadowMapMax);
+    const targetRes = !wantDynamicShadow ? 0 : Math.min(rawTargetRes, effectiveShadowCap);
 
     if (shadowMode !== this.lastShadowMode || targetRes !== this.lastShadowRes) {
       this.lastShadowMode = shadowMode;
@@ -246,11 +269,26 @@ export class ThreeLighting {
         }
         this.lastShadowRes = targetRes;
         renderer.shadowMap.type =
-          shadowMode === 'soft_long' && !isSoftwareGl
+          (shadowMode === 'soft_long' || rayTracingActive) && !isSoftwareGl
             ? THREE.PCFSoftShadowMap
             : THREE.PCFShadowMap;
       }
       renderer.shadowMap.needsUpdate = true;
+    }
+
+    // Upgrade fire point-light shadow map resolution on RT enable, restore cleanly on disable
+    const firePl = this.localLights[0];
+    if (firePl && !isSoftwareGl) {
+      const targetFireRes = rayTracingActive ? 512 : 384;
+      if (this.lastFireShadowRes !== targetFireRes) {
+        this.lastFireShadowRes = targetFireRes;
+        firePl.shadow.mapSize.set(targetFireRes, targetFireRes);
+        if (firePl.shadow.map) {
+          firePl.shadow.map.dispose();
+          firePl.shadow.map = null;
+        }
+        renderer.shadowMap.needsUpdate = true;
+      }
     }
 
     // 2. Dynamic Shadow Projection Metrics (wide frustum & lower angle for long dawn/dusk shadows)
@@ -311,12 +349,13 @@ export class ThreeLighting {
       const elevGain = 0.68 + 0.32 * clampNum(sun.elevation, 0, 1);
       const baseDay = (2.06 + sun.warmth * 0.42 + highTierBoost) * elevGain;
       directIntensity =
-        baseDay * dayMix * clampNum(weather.sunAttenuation * 0.88 + 0.12, 0.26, 1.0) + flashBoost;
+        baseDay * dayMix * clampNum(weather.sunAttenuation * 0.88 + 0.12, 0.26, 1.0) * getWorldSunBrightnessScale(worldId) +
+        flashBoost;
     }
     this.sunLight.intensity = directIntensity;
 
     // Cool Rim / Back-fill DirectionalLight opposite the sun/moon (smoothly fades with sun/moon)
-    const rimStrength = isOff ? 0 : quality.rimLightStrength;
+    const rimStrength = isOff && !rayTracingActive ? 0 : clampNum(quality.rimLightStrength + (rayTracingActive ? 0.22 : 0), 0, 1.0);
     if (rimStrength > 0.01) {
       this.rimLight.visible = true;
       this.rimLight.target.position.set(targetX, 0, targetZ);
@@ -343,6 +382,33 @@ export class ThreeLighting {
     } else {
       this.rimLight.visible = false;
       this.rimLight.intensity = 0;
+    }
+
+    // Ray Tracing multi-bounce warm ground fill light (adds soft indirect bounce illuminating undersides of rocks/foliage/plaza edges)
+    if (rayTracingActive) {
+      this.bounceActive = true;
+      this.bounceLight.visible = true;
+      this.bounceLight.target.position.set(targetX, 0.4, targetZ);
+      this.bounceLight.position.set(
+        targetX + metrics.effDirX * 8.0,
+        2.6,
+        targetZ - metrics.effDirZ * 11.0
+      );
+      if (isDungeon) {
+        this.bounceLight.color.setHex(0xfb923c);
+        this.bounceLight.intensity = 0.22;
+      } else {
+        this.bounceLight.color.setRGB(
+          lerpRgbScalar(0.32, 0.96, smoothDay),
+          lerpRgbScalar(0.42, 0.84, smoothDay),
+          lerpRgbScalar(0.68, 0.62, smoothDay)
+        );
+        this.bounceLight.intensity = lerpRgbScalar(0.18, 0.42, smoothDay);
+      }
+    } else {
+      this.bounceActive = false;
+      this.bounceLight.visible = false;
+      this.bounceLight.intensity = 0;
     }
 
     // Deep dark midnight fill vs cool daytime sky fill — continuously interpolated across 24h cycle
@@ -375,13 +441,18 @@ export class ThreeLighting {
           0.38
         );
 
+    const envRtBoost = rayTracingActive ? 1.65 : 1.0;
     scene.environmentIntensity = !scene.environment
       ? 0
-      : isOff
+      : isOff && !rayTracingActive
       ? 0.24
       : isDungeon
-      ? 0.05
-      : clampNum(lerpRgbScalar(0.022, 0.2, smoothDay * weather.sunAttenuation), 0.02, 0.22);
+      ? 0.05 * envRtBoost
+      : clampNum(
+          lerpRgbScalar(0.022, 0.2, smoothDay * weather.sunAttenuation) * envRtBoost,
+          0.02,
+          rayTracingActive ? 0.48 : 0.22
+        );
 
     // 4. Pooled local PointLights (bright blazing fires + smooth zero-edge ground glow pools + slot 0 real fire shadow)
     const candidates = this.candidatePool;

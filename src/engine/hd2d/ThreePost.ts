@@ -15,6 +15,7 @@ export interface ThreePostUpdateParams {
   sunScreenUv: THREE.Vector2;
   gameTime: number;
   lightningFlash: number;
+  rayTracingActive?: boolean;
 }
 
 export interface ThreePostStatus {
@@ -24,7 +25,92 @@ export interface ThreePostStatus {
   dofActive: boolean;
   cinemaGradeActive: boolean;
   fallbackActive: boolean;
+  rtPassAllocated: boolean;
+  rtPassActive: boolean;
+  rtFallbackActive: boolean;
 }
+
+/**
+ * Lazy Ray Tracing Enhancement Pass (linear HDR, before OutputPass).
+ * Allocated strictly when the user toggles「光线追踪」ON, and immediately disposed when toggled OFF.
+ * Adds:
+ * 1. Subtle 8-tap luminance-guided contact/crevice AO grounding rocks, plaza curbs, tufts & actors
+ * 2. Soft indirect warm/cool bounce GI color bleeding from bright sunlit tiles & torches into shadows
+ * 3. Subtle specular micro-gleam lift on water sparkles, crystals & metals
+ */
+const Hd2dRayTraceEnhanceShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uTexelSize: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+    uRtIntensity: { value: 0.0 },
+    uBounceColor: { value: new THREE.Color(1.0, 0.84, 0.56) },
+    uWetness: { value: 0.08 },
+    uNightMix: { value: 0.0 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uTexelSize;
+    uniform float uRtIntensity;
+    uniform vec3 uBounceColor;
+    uniform float uWetness;
+    uniform float uNightMix;
+    varying vec2 vUv;
+
+    float luma709(vec3 c) {
+      return dot(c, vec3(0.2126, 0.7152, 0.0722));
+    }
+
+    void main() {
+      vec4 base = texture2D(tDiffuse, vUv);
+      vec3 col = base.rgb;
+      if (uRtIntensity <= 0.01) {
+        gl_FragColor = base;
+        return;
+      }
+
+      float cLuma = luma709(col);
+      vec2 r1 = uTexelSize * 2.2;
+      vec2 r2 = uTexelSize * 4.8;
+
+      vec3 sN = texture2D(tDiffuse, clamp(vUv + vec2(0.0, r1.y), 0.001, 0.999)).rgb;
+      vec3 sS = texture2D(tDiffuse, clamp(vUv - vec2(0.0, r1.y), 0.001, 0.999)).rgb;
+      vec3 sE = texture2D(tDiffuse, clamp(vUv + vec2(r1.x, 0.0), 0.001, 0.999)).rgb;
+      vec3 sW = texture2D(tDiffuse, clamp(vUv - vec2(r1.x, 0.0), 0.001, 0.999)).rgb;
+
+      vec3 b1 = texture2D(tDiffuse, clamp(vUv + vec2( r2.x,  r2.y), 0.001, 0.999)).rgb;
+      vec3 b2 = texture2D(tDiffuse, clamp(vUv + vec2(-r2.x,  r2.y), 0.001, 0.999)).rgb;
+      vec3 b3 = texture2D(tDiffuse, clamp(vUv + vec2( r2.x, -r2.y), 0.001, 0.999)).rgb;
+      vec3 b4 = texture2D(tDiffuse, clamp(vUv + vec2(-r2.x, -r2.y), 0.001, 0.999)).rgb;
+
+      vec3 localAvg = (sN + sS + sE + sW) * 0.25;
+      vec3 wideBounce = (b1 + b2 + b3 + b4) * 0.25;
+
+      // 1. Subtle contact crevice darkening where surface sits recessed beside brighter neighbors
+      float occDiff = max(0.0, luma709(localAvg) - cLuma);
+      float aoMask = smoothstep(0.03, 0.34, occDiff) * (1.0 - smoothstep(0.45, 0.92, cLuma));
+      float aoFactor = 1.0 - aoMask * (0.24 * uRtIntensity);
+
+      // 2. Soft indirect GI bounce light bleeding from bright golden stone/torch pools into darker nearby surfaces
+      float bounceEnergy = smoothstep(0.18, 0.95, luma709(wideBounce));
+      float shadowRec = 1.0 - smoothstep(0.08, 0.65, cLuma);
+      vec3 bounceLight = wideBounce * mix(vec3(1.0), uBounceColor, 0.42) * bounceEnergy * shadowRec * (0.22 + uWetness * 0.14 + uNightMix * 0.16) * uRtIntensity;
+
+      // 3. Crisp specular sheen clarity on highlights (wet stones, water sparkles, blades & magic crystals)
+      float hiMask = smoothstep(0.42, 1.05, cLuma);
+      vec3 hiLift = col * (hiMask * (0.14 + uWetness * 0.12) * uRtIntensity);
+
+      vec3 result = max(vec3(0.0), col * aoFactor + bounceLight + hiLift);
+      gl_FragColor = vec4(result, base.a);
+    }
+  `,
+};
 
 /**
  * Unified single-pass HD-2D Cinema Shader (linear HDR before OutputPass).
@@ -150,9 +236,13 @@ export class ThreePost {
   private readonly composer: EffectComposer | null = null;
   private readonly bloomPass: UnrealBloomPass | null = null;
   private readonly cinemaPass: ShaderPass | null = null;
+  private rtPass: ShaderPass | null = null;
   private readonly outputPass: OutputPass | null = null;
 
+  private vw = 1280;
+  private vh = 720;
   private fallbackActive = false;
+  private rtFallbackActive = false;
   private bloomScale = 0.28;
   private status: ThreePostStatus = {
     composerEnabled: false,
@@ -161,6 +251,9 @@ export class ThreePost {
     dofActive: false,
     cinemaGradeActive: false,
     fallbackActive: false,
+    rtPassAllocated: false,
+    rtPassActive: false,
+    rtFallbackActive: false,
   };
 
   constructor(
@@ -173,6 +266,8 @@ export class ThreePost {
     isSoftwareGl: boolean,
     opts?: { allowComposer?: boolean; bloomScale?: number }
   ) {
+    this.vw = Math.max(1, vw);
+    this.vh = Math.max(1, vh);
     this.bloomScale = clampNum(opts?.bloomScale ?? 0.26, 0.2, 0.34);
     if (isSoftwareGl || opts?.allowComposer === false) {
       return;
@@ -219,7 +314,48 @@ export class ThreePost {
     }
   }
 
+  private ensureRtPass(): ShaderPass | null {
+    if (this.rtPass) return this.rtPass;
+    if (!this.composer || !this.outputPass || this.fallbackActive || this.rtFallbackActive) {
+      return null;
+    }
+    try {
+      const pass = new ShaderPass(Hd2dRayTraceEnhanceShader);
+      pass.uniforms.uTexelSize.value.set(1 / Math.max(1, this.vw), 1 / Math.max(1, this.vh));
+      const outIdx = this.composer.passes.indexOf(this.outputPass);
+      if (outIdx >= 0) {
+        this.composer.passes.splice(outIdx, 0, pass);
+      } else {
+        this.composer.addPass(pass);
+      }
+      this.rtPass = pass;
+      return pass;
+    } catch {
+      this.rtFallbackActive = true;
+      this.rtPass = null;
+      return null;
+    }
+  }
+
+  private disposeRtPass(): void {
+    if (!this.rtPass) return;
+    if (this.composer) {
+      const idx = this.composer.passes.indexOf(this.rtPass);
+      if (idx >= 0) {
+        this.composer.passes.splice(idx, 1);
+      }
+    }
+    try {
+      this.rtPass.dispose();
+    } catch {
+      // Ignore double-dispose
+    }
+    this.rtPass = null;
+  }
+
   public resize(vw: number, vh: number, dpr: number): void {
+    this.vw = Math.max(1, vw);
+    this.vh = Math.max(1, vh);
     if (!this.composer || this.fallbackActive) return;
     try {
       const postDpr = Math.min(dpr, 1.0);
@@ -233,6 +369,9 @@ export class ThreePost {
         this.cinemaPass.uniforms.uAspect.value = vw / Math.max(1, vh);
         this.cinemaPass.uniforms.uTexelSize.value.set(1 / Math.max(1, vw), 1 / Math.max(1, vh));
       }
+      if (this.rtPass) {
+        this.rtPass.uniforms.uTexelSize.value.set(1 / Math.max(1, vw), 1 / Math.max(1, vh));
+      }
     } catch {
       this.fallbackActive = true;
     }
@@ -244,17 +383,32 @@ export class ThreePost {
     camera: THREE.PerspectiveCamera,
     params: ThreePostUpdateParams
   ): void {
-    const { quality, sun, weather, worldId, sunScreenUv, gameTime, lightningFlash } = params;
+    const {
+      quality,
+      sun,
+      weather,
+      worldId,
+      sunScreenUv,
+      gameTime,
+      lightningFlash,
+      rayTracingActive = false,
+    } = params;
     const isOff = quality.lightingQuality === 'off';
     const isDungeon = worldId === 'dungeon';
+
+    // Immediately free RT pass GPU resources when turned OFF
+    if (!rayTracingActive && this.rtPass) {
+      this.disposeRtPass();
+    }
 
     const wantComposer =
       Boolean(this.composer) &&
       !this.fallbackActive &&
       quality.useWebGlPost &&
-      !isOff;
+      (!isOff || rayTracingActive);
 
     if (!wantComposer || !this.composer) {
+      if (this.rtPass) this.disposeRtPass();
       this.status = {
         composerEnabled: false,
         bloomActive: false,
@@ -262,6 +416,9 @@ export class ThreePost {
         dofActive: false,
         cinemaGradeActive: false,
         fallbackActive: this.fallbackActive,
+        rtPassAllocated: false,
+        rtPassActive: false,
+        rtFallbackActive: this.rtFallbackActive,
       };
       renderer.render(scene, camera);
       return;
@@ -340,6 +497,26 @@ export class ThreePost {
       }
     }
 
+    // 3. Lazy Ray Tracing Enhancement Pass (contact crevice AO + warm indirect GI bounce + specular gleam)
+    let rtPassActive = false;
+    if (rayTracingActive) {
+      const rt = this.ensureRtPass();
+      if (rt) {
+        rt.enabled = true;
+        rt.uniforms.uTexelSize.value.set(1 / Math.max(1, this.vw), 1 / Math.max(1, this.vh));
+        rt.uniforms.uRtIntensity.value = 0.85;
+        rt.uniforms.uWetness.value = weather.wetness;
+        rt.uniforms.uNightMix.value = clampNum(1 - sun.directLightStrength, 0, 1);
+        const [sr, sg, sb] = sun.sunColorRgb;
+        rt.uniforms.uBounceColor.value.setRGB(
+          isDungeon ? 0.98 : clampNum(sr / 255, 0, 1),
+          isDungeon ? 0.56 : clampNum(sg / 255, 0, 1),
+          isDungeon ? 0.28 : clampNum(sb / 255, 0, 1)
+        );
+        rtPassActive = true;
+      }
+    }
+
     try {
       this.composer.render();
       this.status = {
@@ -349,8 +526,15 @@ export class ThreePost {
         dofActive,
         cinemaGradeActive,
         fallbackActive: this.fallbackActive,
+        rtPassAllocated: Boolean(this.rtPass),
+        rtPassActive,
+        rtFallbackActive: this.rtFallbackActive,
       };
     } catch {
+      if (this.rtPass) {
+        this.disposeRtPass();
+        this.rtFallbackActive = true;
+      }
       this.fallbackActive = true;
       this.status = {
         composerEnabled: false,
@@ -359,6 +543,9 @@ export class ThreePost {
         dofActive: false,
         cinemaGradeActive: false,
         fallbackActive: true,
+        rtPassAllocated: false,
+        rtPassActive: false,
+        rtFallbackActive: this.rtFallbackActive,
       };
       renderer.render(scene, camera);
     }
@@ -369,6 +556,7 @@ export class ThreePost {
   }
 
   public dispose(): void {
+    this.disposeRtPass();
     this.bloomPass?.dispose();
     this.cinemaPass?.dispose();
     this.outputPass?.dispose();

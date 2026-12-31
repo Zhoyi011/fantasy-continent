@@ -28,8 +28,11 @@ import {
 import { clamp, TAU, type WorldData } from '../world';
 import { computeCutoutFoldVertex, PX_PER_UNIT } from './math';
 import {
+  createActorIdleState,
   getActorSpriteConfig,
   resolveFacingDirection,
+  stepActorIdleState,
+  type ActorIdleState,
   type SpriteDirection,
 } from './spriteSheetConfig';
 import { ActorSpriteSheetManager } from './spriteSheetManager';
@@ -50,6 +53,7 @@ interface CutoutSlot {
   lastKey: string;
   lastHorizontalDir: 'left' | 'right';
   idleStartTime: number;
+  idleState: ActorIdleState;
   usingSpriteSheet: boolean;
 }
 
@@ -222,6 +226,7 @@ function makeCutoutSlot(
     lastKey: '',
     lastHorizontalDir: 'right',
     idleStartTime: 0,
+    idleState: createActorIdleState(),
     usingSpriteSheet: false,
   };
 }
@@ -914,11 +919,21 @@ export class ThreeActors {
     const spriteCfg = getActorSpriteConfig(hero.classId);
     if (spriteCfg) {
       const idleElapsedSec = Math.max(0, gameTime - slot.idleStartTime);
+      const preferredSheet =
+        spriteCfg.sheets[slot.lastHorizontalDir] ?? spriteCfg.sheets[facingDir] ?? null;
+      const idleOverride = stepActorIdleState({
+        idleState: slot.idleState,
+        gameTime,
+        isBusy,
+        config: spriteCfg,
+        preferredSheet,
+      });
       const resolved = this.spriteSheets.resolveFrame({
         classId: hero.classId,
         state: hero,
         lastHorizontalDir: slot.lastHorizontalDir,
         idleElapsedSec,
+        idleOverride,
         slotWidthPx: HERO_SLOT_W,
         slotHeightPx: HERO_SLOT_H,
         slotAnchorX: HERO_SLOT_CX,

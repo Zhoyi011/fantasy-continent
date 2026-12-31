@@ -6,6 +6,7 @@ import type {
   GraphicsDetailsConfig,
   GraphicsPresetId,
   LightingQualityLevel,
+  PortalWindowMode,
   RenderQualityBudget,
   ShadowQualityLevel,
   SunLightingState,
@@ -104,32 +105,26 @@ export interface GraphicsPresetMeta {
 export const GRAPHICS_PRESET_META: GraphicsPresetMeta[] = [
   {
     id: 'low',
-    label: '最低',
-    tagline: '关闭动态长影与后处理，保障低配与跨端极速流畅',
+    label: '流畅',
+    tagline: '大幅压低 DPR、阴影、粒子与草丛密度，保障老显卡与集显极速流畅',
     badgeColor: '#94a3b8',
   },
   {
     id: 'medium',
-    label: '中',
-    tagline: '基础粒子与天气、轻量接地影，关闭重型光影',
+    label: '标准',
+    tagline: '轻量化基础光影、接地影与少量 3D 野草点缀，兼顾清晰度与帧率（默认）',
     badgeColor: '#38bdf8',
   },
   {
-    id: 'high_mid',
-    label: '较高',
-    tagline: '平衡流畅与动态方向影子、基础光影叠加（默认）',
-    badgeColor: '#34d399',
-  },
-  {
     id: 'high',
-    label: '高',
-    tagline: '柔和斜向长影、细腻天气粒子与全太阳光色过渡',
+    label: '超高',
+    tagline: '原“极限”档优化重塑：柔和长投影、水面泛光、景深暗角与丰盈花草',
     badgeColor: '#fbbf24',
   },
   {
-    id: 'ultra',
+    id: 'extreme',
     label: '极限',
-    tagline: '电影级暖金斜阳、斜射光束、景深暗角、水面 Bloom 与色调映射',
+    tagline: '全新旗舰画质：最高像素比、2K 细腻软影、多层通透光照与满覆盖 3D 花海',
     badgeColor: '#f59e0b',
   },
 ];
@@ -148,19 +143,13 @@ export const GRAPHICS_PRESET_CONFIGS: Record<BuiltInGraphicsPresetId, GraphicsDe
     shadowQuality: 'blob',
     lightingQuality: 'basic',
   },
-  high_mid: {
-    particleQuality: 'high',
-    weatherQuality: 'medium',
-    shadowQuality: 'directional',
-    lightingQuality: 'enhanced',
-  },
   high: {
     particleQuality: 'high',
     weatherQuality: 'high',
     shadowQuality: 'soft_long',
     lightingQuality: 'high',
   },
-  ultra: {
+  extreme: {
     particleQuality: 'ultra',
     weatherQuality: 'ultra',
     shadowQuality: 'soft_long',
@@ -168,7 +157,7 @@ export const GRAPHICS_PRESET_CONFIGS: Record<BuiltInGraphicsPresetId, GraphicsDe
   },
 };
 
-export const DEFAULT_GRAPHICS_PRESET: BuiltInGraphicsPresetId = 'high_mid';
+export const DEFAULT_GRAPHICS_PRESET: BuiltInGraphicsPresetId = 'medium';
 
 export const DEFAULT_GRAPHICS_DETAILS: GraphicsDetailsConfig = {
   ...GRAPHICS_PRESET_CONFIGS[DEFAULT_GRAPHICS_PRESET],
@@ -212,6 +201,21 @@ export function resolveGraphicsPresetFromDetails(details: GraphicsDetailsConfig)
   return 'custom';
 }
 
+/**
+ * Normalizes legacy preset IDs from older saves:
+ * - `high_mid` -> `medium`
+ * - `ultra` -> `high` (or matched via 4-tuple when details are provided)
+ */
+export function migrateLegacyGraphicsPresetId(raw: unknown): BuiltInGraphicsPresetId | 'custom' | null {
+  if (typeof raw !== 'string') return null;
+  if (raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'extreme' || raw === 'custom') {
+    return raw;
+  }
+  if (raw === 'high_mid') return 'medium';
+  if (raw === 'ultra') return 'high';
+  return null;
+}
+
 export function applyGraphicsPresetToSettings(
   settings: GameSettings,
   presetId: BuiltInGraphicsPresetId
@@ -224,6 +228,12 @@ export function applyGraphicsPresetToSettings(
     weatherQuality: cfg.weatherQuality,
     shadowQuality: cfg.shadowQuality,
     lightingQuality: cfg.lightingQuality,
+    // Keep rayTracingEnabled and portalWindowMode strictly independent of preset changes
+    rayTracingEnabled: Boolean(settings.rayTracingEnabled),
+    portalWindowMode:
+      settings.portalWindowMode === 'on' || settings.portalWindowMode === 'off'
+        ? settings.portalWindowMode
+        : 'auto',
   };
 }
 
@@ -241,34 +251,95 @@ export function applyGraphicsDetailChange(
     ...settings,
     ...nextDetails,
     graphicsPreset: resolveGraphicsPresetFromDetails(nextDetails),
+    rayTracingEnabled: Boolean(settings.rayTracingEnabled),
+    portalWindowMode:
+      settings.portalWindowMode === 'on' || settings.portalWindowMode === 'off'
+        ? settings.portalWindowMode
+        : 'auto',
   };
+}
+
+/**
+ * Determines whether the grand portal displays the real parallax other-world preview window.
+ *  - 'on': always enabled regardless of graphics preset
+ *  - 'off': always disabled (uses lightweight energy vortex)
+ *  - 'auto': enabled only on `high` (超高) and `extreme` (极限) presets (or custom with high/cinematic lighting)
+ */
+export function resolvePortalWindowEnabled(
+  mode: PortalWindowMode | undefined,
+  preset: GraphicsPresetId,
+  lightingQuality: LightingQualityLevel
+): boolean {
+  if (mode === 'on') return true;
+  if (mode === 'off') return false;
+  if (preset === 'high' || preset === 'extreme') return true;
+  if (preset === 'custom') return lightingQuality === 'high' || lightingQuality === 'cinematic';
+  return false;
+}
+
+export interface FoliageDensityBudget {
+  maxGrassTufts: number;
+  maxFlowerClusters: number;
+  foliageRadiusX: number;
+  foliageRadiusZ: number;
+}
+
+export const FOLIAGE_DENSITY_BY_PRESET: Record<BuiltInGraphicsPresetId, FoliageDensityBudget> = {
+  low: { maxGrassTufts: 160, maxFlowerClusters: 36, foliageRadiusX: 11, foliageRadiusZ: 10 },
+  medium: { maxGrassTufts: 320, maxFlowerClusters: 80, foliageRadiusX: 13, foliageRadiusZ: 12 },
+  high: { maxGrassTufts: 680, maxFlowerClusters: 190, foliageRadiusX: 16, foliageRadiusZ: 14 },
+  extreme: { maxGrassTufts: 1120, maxFlowerClusters: 320, foliageRadiusX: 19, foliageRadiusZ: 17 },
+};
+
+function resolveCustomFoliageBudget(settings: GraphicsDetailsConfig): FoliageDensityBudget {
+  const score =
+    (settings.lightingQuality === 'cinematic'
+      ? 3
+      : settings.lightingQuality === 'high'
+      ? 2
+      : settings.lightingQuality === 'enhanced'
+      ? 1.5
+      : settings.lightingQuality === 'basic'
+      ? 1
+      : 0) +
+    (settings.particleQuality === 'ultra'
+      ? 3
+      : settings.particleQuality === 'high'
+      ? 2
+      : settings.particleQuality === 'medium'
+      ? 1
+      : 0);
+  if (score >= 5) return FOLIAGE_DENSITY_BY_PRESET.extreme;
+  if (score >= 3.2) return FOLIAGE_DENSITY_BY_PRESET.high;
+  if (score >= 1.5) return FOLIAGE_DENSITY_BY_PRESET.medium;
+  return FOLIAGE_DENSITY_BY_PRESET.low;
 }
 
 export function getRenderQualityBudget(
   settings: Pick<
     GameSettings,
     'graphicsPreset' | 'particleQuality' | 'weatherQuality' | 'shadowQuality' | 'lightingQuality'
-  >
+  > & { rayTracingEnabled?: boolean; portalWindowMode?: PortalWindowMode }
 ): RenderQualityBudget {
   const particleScaleMap: Record<EffectQualityLevel, number> = {
     off: 0,
-    low: 0.3,
-    medium: 0.62,
-    high: 1.0,
+    low: 0.24,
+    medium: 0.48,
+    high: 0.95,
     ultra: 1.5,
   };
   const ambientCapMap: Record<EffectQualityLevel, number> = {
     off: 0,
-    low: 12,
-    medium: 32,
-    high: 60,
+    low: 8,
+    medium: 20,
+    high: 56,
     ultra: 105,
   };
   const weatherScaleMap: Record<EffectQualityLevel, number> = {
     off: 0,
-    low: 0.3,
-    medium: 0.62,
-    high: 1.0,
+    low: 0.25,
+    medium: 0.5,
+    high: 0.95,
     ultra: 1.48,
   };
 
@@ -278,7 +349,7 @@ export function getRenderQualityBudget(
   const volumetricMap: Record<LightingQualityLevel, number> = {
     off: 0,
     basic: 0,
-    enhanced: 0.24,
+    enhanced: 0.22,
     high: 0.56,
     cinematic: 1.0,
   };
@@ -291,8 +362,8 @@ export function getRenderQualityBudget(
   };
   const gradingMap: Record<LightingQualityLevel, number> = {
     off: 0,
-    basic: 0.25,
-    enhanced: 0.56,
+    basic: 0.22,
+    enhanced: 0.54,
     high: 0.82,
     cinematic: 1.0,
   };
@@ -301,14 +372,14 @@ export function getRenderQualityBudget(
     basic: 0,
     enhanced: 0,
     high: 0.12,
-    cinematic: 0.26,
+    cinematic: 0.24,
   };
   const vignetteMap: Record<LightingQualityLevel, number> = {
     off: 0,
-    basic: 0.1,
-    enhanced: 0.18,
-    high: 0.26,
-    cinematic: 0.34,
+    basic: 0.08,
+    enhanced: 0.16,
+    high: 0.25,
+    cinematic: 0.30,
   };
   const sunShaftMap: Record<LightingQualityLevel, number> = {
     off: 0,
@@ -319,11 +390,16 @@ export function getRenderQualityBudget(
   };
   const rimLightMap: Record<LightingQualityLevel, number> = {
     off: 0,
-    basic: 0.18,
-    enhanced: 0.34,
+    basic: 0.14,
+    enhanced: 0.32,
     high: 0.52,
-    cinematic: 0.68,
+    cinematic: 0.72,
   };
+
+  const foliage =
+    settings.graphicsPreset !== 'custom' && settings.graphicsPreset in FOLIAGE_DENSITY_BY_PRESET
+      ? FOLIAGE_DENSITY_BY_PRESET[settings.graphicsPreset as BuiltInGraphicsPresetId]
+      : resolveCustomFoliageBudget(settings);
 
   return {
     preset: settings.graphicsPreset,
@@ -336,7 +412,7 @@ export function getRenderQualityBudget(
     weatherParticleScale: weatherScaleMap[settings.weatherQuality],
     dynamicShadows: shadow === 'directional' || shadow === 'soft_long',
     softShadows: shadow === 'soft_long',
-    shadowLengthScale: shadow === 'off' ? 0 : shadow === 'blob' ? 0.52 : shadow === 'directional' ? 0.96 : 1.24,
+    shadowLengthScale: shadow === 'off' ? 0 : shadow === 'blob' ? 0.52 : shadow === 'directional' ? 0.96 : 1.26,
     waterSpecular: lighting === 'enhanced' || lighting === 'high' || lighting === 'cinematic',
     volumetricSunbeams: volumetricMap[lighting],
     bloomStrength: bloomMap[lighting],
@@ -346,6 +422,20 @@ export function getRenderQualityBudget(
     sunShaftStrength: sunShaftMap[lighting],
     rimLightStrength: rimLightMap[lighting],
     useWebGlPost: lighting === 'enhanced' || lighting === 'high' || lighting === 'cinematic',
+    maxGrassTufts: foliage.maxGrassTufts,
+    maxFlowerClusters: foliage.maxFlowerClusters,
+    foliageRadiusX: foliage.foliageRadiusX,
+    foliageRadiusZ: foliage.foliageRadiusZ,
+    rayTracingEnabled: Boolean(settings.rayTracingEnabled),
+    portalWindowMode:
+      settings.portalWindowMode === 'on' || settings.portalWindowMode === 'off'
+        ? settings.portalWindowMode
+        : 'auto',
+    portalWindowEnabled: resolvePortalWindowEnabled(
+      settings.portalWindowMode,
+      settings.graphicsPreset,
+      lighting
+    ),
   };
 }
 

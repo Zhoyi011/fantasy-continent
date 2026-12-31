@@ -21,6 +21,7 @@ import {
   EFFECT_QUALITY_OPTIONS,
   GRAPHICS_PRESET_META,
   LIGHTING_QUALITY_OPTIONS,
+  resolvePortalWindowEnabled,
   SHADOW_QUALITY_OPTIONS,
 } from '../game/graphics';
 import {
@@ -30,7 +31,12 @@ import {
   rebindKeybinding,
   TARGET_PRIORITY_OPTIONS,
 } from '../game/rules';
-import type { GameSettings, KeybindingAction } from '../game/types';
+import {
+  classifyRayTracingSupport,
+  type RayTracingMode,
+  type RayTracingSupportInfo,
+} from '../engine/hd2d/rayTracing';
+import type { GameSettings, KeybindingAction, PortalWindowMode } from '../game/types';
 import type { TouchControlMode } from '../hooks/useMobileControls';
 import { usePwaUpdate } from '../hooks/usePwaUpdate';
 import {
@@ -151,6 +157,55 @@ export function SettingsContent({
 
   const selectedPresetMeta = GRAPHICS_PRESET_META.find((m) => m.id === settings.graphicsPreset);
 
+  // Read live WebGL2 capability probe from the running ThreeStage without creating extra WebGL contexts
+  const [rtDiag, setRtDiag] = useState<{
+    support: RayTracingSupportInfo | null;
+    mode: RayTracingMode | null;
+  }>({ support: null, mode: null });
+
+  useEffect(() => {
+    const readDiag = () => {
+      if (typeof window === 'undefined') return;
+      const diagFn = (window as unknown as {
+        __FANTASY_DIAG__?: () => {
+          three?: {
+            rayTracingSupport?: RayTracingSupportInfo;
+            rayTracingMode?: RayTracingMode;
+          } | null;
+        };
+      }).__FANTASY_DIAG__;
+      const three = diagFn?.()?.three;
+      setRtDiag({
+        support: three?.rayTracingSupport ?? null,
+        mode: three?.rayTracingMode ?? null,
+      });
+    };
+    readDiag();
+    const timer = window.setTimeout(readDiag, 120);
+    return () => window.clearTimeout(timer);
+  }, [settings.rayTracingEnabled, settings.graphicsPreset]);
+
+  const rtSupport: RayTracingSupportInfo =
+    rtDiag.support ??
+    classifyRayTracingSupport({
+      rendererLabel: '',
+      webgl2Supported: typeof WebGL2RenderingContext !== 'undefined',
+    });
+  const rtEnabled = Boolean(settings.rayTracingEnabled);
+  const rtActiveMode: RayTracingMode = !rtEnabled
+    ? 'off'
+    : rtDiag.mode && rtDiag.mode !== 'off'
+    ? rtDiag.mode
+    : rtSupport.recommendedModeWhenEnabled;
+  const rtModeLabel =
+    rtActiveMode === 'native'
+      ? '原生光追运行中'
+      : rtActiveMode === 'enhanced'
+      ? '兼容增强运行中'
+      : rtActiveMode === 'software_fallback'
+      ? '软渲染降级运行中'
+      : '未开启';
+
   return (
     <div className="space-y-5 pt-4">
       {/* Section 0: Graphics Presets, Solar Lighting & FPS Toggle */}
@@ -166,12 +221,12 @@ export function SettingsContent({
           >
             {settings.graphicsPreset === 'custom'
               ? '自定义'
-              : `预设 · ${selectedPresetMeta?.label ?? '较高'}`}
+              : `预设 · ${selectedPresetMeta?.label ?? '标准'}`}
           </span>
         </div>
 
         <div className="rounded-lg bg-slate-900/75 border border-slate-800 px-3.5 py-3 space-y-2.5">
-          <div className="grid grid-cols-5 gap-1.5">
+          <div className="grid grid-cols-4 gap-1.5">
             {GRAPHICS_PRESET_META.map((meta) => {
               const active = settings.graphicsPreset === meta.id;
               return (
@@ -308,6 +363,143 @@ export function SettingsContent({
             </div>
           </div>
         </div>
+
+        <div className="rounded-lg bg-slate-900/75 border border-slate-800 px-3.5 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-semibold text-slate-100">
+                <Sparkles className="w-4 h-4 text-cyan-300 shrink-0" />
+                <span>光线追踪</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                    rtSupport.nativeSupported
+                      ? 'border-emerald-400/50 bg-emerald-950/40 text-emerald-200'
+                      : rtSupport.enhancedSupported
+                      ? 'border-cyan-400/45 bg-cyan-950/40 text-cyan-200'
+                      : 'border-amber-400/45 bg-amber-950/40 text-amber-200'
+                  }`}
+                >
+                  {rtSupport.badgeText}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                独立于画质档位控制；支持光追的显卡优先走增强光照与反射，切换预设不会被覆盖
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="settings-rt-toggle"
+              aria-label="切换光线追踪"
+              aria-pressed={rtEnabled}
+              onClick={() => onChange({ ...settings, rayTracingEnabled: !rtEnabled })}
+              className={`min-h-[40px] shrink-0 px-3.5 py-1.5 rounded-md text-xs font-bold cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+                rtEnabled
+                  ? 'bg-cyan-400 text-slate-950 hover:bg-cyan-300'
+                  : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
+              }`}
+            >
+              {rtEnabled ? '已开启' : '已关闭'}
+            </button>
+          </div>
+          <p
+            data-testid="settings-rt-status"
+            className={`text-[11px] leading-snug rounded border px-2.5 py-1.5 ${
+              rtEnabled
+                ? rtActiveMode === 'software_fallback'
+                  ? 'border-amber-500/35 bg-amber-950/25 text-amber-200'
+                  : 'border-cyan-500/35 bg-cyan-950/25 text-cyan-200'
+                : 'border-slate-800 bg-slate-950/50 text-slate-400'
+            }`}
+          >
+            {rtEnabled ? `状态：${rtModeLabel} · ${rtSupport.statusText}` : `状态：已关闭（已释放光追后处理与反弹补光资源） · ${rtSupport.statusText}`}
+          </p>
+        </div>
+
+        {(() => {
+          const portalMode: PortalWindowMode =
+            settings.portalWindowMode === 'on' || settings.portalWindowMode === 'off'
+              ? settings.portalWindowMode
+              : 'auto';
+          const portalActive = resolvePortalWindowEnabled(
+            portalMode,
+            settings.graphicsPreset,
+            settings.lightingQuality
+          );
+          const portalOptions: { id: PortalWindowMode; label: string; desc: string }[] = [
+            { id: 'auto', label: '随画质', desc: '仅超高/极限' },
+            { id: 'on', label: '开启', desc: '始终显示' },
+            { id: 'off', label: '关闭', desc: '轻量光环' },
+          ];
+          return (
+            <div className="rounded-lg bg-slate-900/75 border border-slate-800 px-3.5 py-2.5 space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-semibold text-slate-100">
+                    <Eye className="w-4 h-4 text-sky-300 shrink-0" />
+                    <span>传送门异界视窗</span>
+                    <span
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                        portalActive
+                          ? 'border-sky-400/50 bg-sky-950/45 text-sky-200'
+                          : 'border-slate-700 bg-slate-950/60 text-slate-400'
+                      }`}
+                    >
+                      {portalActive ? '实景区块投影' : '轻量符文环'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    开启后将预加载目标世界周边区块，在拱门内实时投影另一世界的独立天气与阳光亮度，穿越时可直接复用已烘培区块加速加载（需额外渲染通道，推荐超高 / 极限开启）
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-1 shrink-0 sm:w-[216px]">
+                  {portalOptions.map((opt) => {
+                    const active = portalMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`settings-portal-window-${opt.id}`}
+                        aria-label={`传送门视窗：${opt.label}`}
+                        aria-pressed={active}
+                        onClick={() => onChange({ ...settings, portalWindowMode: opt.id })}
+                        className={`min-h-[40px] px-2 py-1 rounded-md text-center border cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                          active
+                            ? 'bg-sky-400 text-slate-950 border-sky-300'
+                            : 'bg-slate-950/75 text-slate-300 border-slate-800 hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="text-xs font-bold leading-tight">{opt.label}</div>
+                        <div
+                          className={`text-[9px] leading-tight mt-0.5 ${
+                            active ? 'text-slate-900 font-semibold' : 'text-slate-400'
+                          }`}
+                        >
+                          {opt.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <p
+                data-testid="settings-portal-window-status"
+                className={`text-[11px] leading-snug rounded border px-2.5 py-1.5 ${
+                  portalActive
+                    ? 'border-sky-500/35 bg-sky-950/25 text-sky-200'
+                    : 'border-slate-800 bg-slate-950/50 text-slate-400'
+                }`}
+              >
+                {portalActive
+                  ? portalMode === 'auto'
+                    ? '状态：已随超高/极限画质自动开启 · 实时预加载目标世界区块并投影其天气与日照'
+                    : '状态：已独立强制开启 · 实时预加载目标世界区块并投影其天气与日照'
+                  : portalMode === 'auto'
+                  ? '状态：当前画质默认关闭（仅推荐超高/极限开启，已释放预加载区块与视窗通道）'
+                  : '状态：已独立关闭 · 已释放异界区块缓存与渲染通道'}
+              </p>
+            </div>
+          );
+        })()}
 
         <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-900/75 border border-slate-800 px-3.5 py-2.5">
           <div className="min-w-0">

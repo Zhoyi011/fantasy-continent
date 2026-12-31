@@ -1,7 +1,12 @@
 import * as THREE from 'three';
 import type { BossEntity, WarningEntity } from '../entities';
 import { clamp, TAU, type TileSpriteAtlas, type WorldData } from '../world';
-import type { EffectiveWeatherVisuals, WorldId } from '../../game/types';
+import type {
+  EffectiveWeatherVisuals,
+  GraphicsPresetId,
+  WeatherKind,
+  WorldId,
+} from '../../game/types';
 import {
   buildSpatialGrid,
   PX_PER_UNIT,
@@ -12,12 +17,35 @@ import {
 } from './math';
 import {
   bakeTerrainChunkCanvas,
-  buildChunkWaterQuadData,
+  buildChunkWaterSurfaceData,
   CHUNK_TILES,
   computeChunkFogSignature,
   getWorldWaterTint,
   ProceduralTextureBank,
 } from './ThreeTextures';
+import {
+  buildRockClusterGeometry,
+  buildTreeGeometries,
+} from './environmentGeometry';
+import {
+  collectVisibleFoliage,
+  FLOWER_MAX_VISIBLE_CLUSTERS,
+  GRASS_MAX_VISIBLE_TUFTS,
+  type FlowerScatterItem,
+  type GrassScatterItem,
+} from './grassScatter';
+import {
+  buildAltarGeometries,
+  buildPortalArchGeometries,
+  buildSocialBoardGeometries,
+} from './landmarkGeometry';
+import { createSocialBoardTexture } from './portalPreview';
+import {
+  buildWorldDataCacheKey,
+  ThreePortalWindow,
+  type PortalWindowRenderStatus,
+  type PrebakedChunkTransfer,
+} from './ThreePortalWindow';
 
 interface CachedChunk {
   cx: number;
@@ -62,26 +90,28 @@ export class ThreeWorld {
 
   private readonly chunkGeo: THREE.PlaneGeometry;
   private readonly terrainNormalScale = new THREE.Vector2(0.32, 0.32);
-  private readonly waterMat: THREE.MeshPhysicalMaterial;
+  private readonly waterMat: THREE.MeshStandardMaterial;
   private readonly waterUniforms = {
     uTime: { value: 0 },
     uSunDir: { value: new THREE.Vector3(0.4, 0.72, 0.5).normalize() },
     uSunColor: { value: new THREE.Color(1.0, 0.9, 0.74) },
+    uShallowColor: { value: new THREE.Color(0x52d6e8) },
+    uFoamColor: { value: new THREE.Color(0xf0f9ff) },
     uSpecularStrength: { value: 1.0 },
     uWetness: { value: 0.1 },
+    uRtStrength: { value: 0.0 },
   };
   private readonly terrainNormalMap: THREE.CanvasTexture;
   private readonly terrainRoughnessMap: THREE.CanvasTexture;
 
   private decoWorldKey = '';
-  private treeTrunks!: THREE.InstancedMesh;
-  private treeLowerCrowns!: THREE.InstancedMesh;
-  private treeMidCrowns!: THREE.InstancedMesh;
-  private treeUpperCrowns!: THREE.InstancedMesh;
-  private rockPrimary!: THREE.InstancedMesh;
-  private rockSecondary!: THREE.InstancedMesh;
+  // Merged composite instanced props: trees (4 -> 2 draw calls), rocks (2 -> 1 draw call)
+  private treeWoodMesh!: THREE.InstancedMesh;
+  private treeCanopyMesh!: THREE.InstancedMesh;
+  private treeCanopyDepthMat!: THREE.MeshDepthMaterial;
+  private rockClusterMesh!: THREE.InstancedMesh;
   private rockEntries: { x: number; z: number; sc: number; rot: number; squash: number; tint: number }[] = [];
-  private treeEntries: { x: number; z: number; sc: number; ph: number; rot: number; tint: number }[] = [];
+  private treeEntries: { x: number; z: number; scXZ: number; scY: number; rot: number; tint: number }[] = [];
   private treeGrid: SpatialGrid = { cellSize: CHUNK_TILES, cells: new Map() };
   private rockGrid: SpatialGrid = { cellSize: CHUNK_TILES, cells: new Map() };
   private visibleTreeIndices: number[] = [];
@@ -96,13 +126,38 @@ export class ThreeWorld {
   private lastRockCullZ = Number.NaN;
   private lastTreeCullX = Number.NaN;
   private lastTreeCullZ = Number.NaN;
-  private lastTreeSwayAt = -999;
   private lastTerrainWetness = -1;
 
-  private readonly treeTrunkMat: THREE.MeshStandardMaterial;
-  private readonly treeLeafMat: THREE.MeshStandardMaterial;
-  private readonly treeLeafTopMat: THREE.MeshStandardMaterial;
+  private readonly treeUniforms = {
+    uTime: { value: 0 },
+    uWindStrength: { value: 0.25 },
+    uWindBias: { value: 0.0 },
+  };
+  private readonly rockUniforms = {
+    uMossColor: { value: new THREE.Color(0x4f9a45) },
+    uMossStrength: { value: 0.58 },
+  };
+  private readonly treeWoodMat: THREE.MeshStandardMaterial;
+  private readonly treeCanopyMat: THREE.MeshStandardMaterial;
   private readonly rockMat: THREE.MeshStandardMaterial;
+  private grassTuftMesh!: THREE.InstancedMesh;
+  private flowerStemMesh!: THREE.InstancedMesh;
+  private flowerPetalMesh!: THREE.InstancedMesh;
+  private flowerCenterMesh!: THREE.InstancedMesh;
+  private grassMat!: THREE.MeshStandardMaterial;
+  private flowerStemMat!: THREE.MeshStandardMaterial;
+  private flowerPetalMat!: THREE.MeshStandardMaterial;
+  private flowerCenterMat!: THREE.MeshStandardMaterial;
+  private readonly foliageUniforms = {
+    uTime: { value: 0 },
+    uWindStrength: { value: 0.25 },
+    uWindBias: { value: 0.0 },
+  };
+  private readonly grassScatterScratch: GrassScatterItem[] = [];
+  private readonly flowerScatterScratch: FlowerScatterItem[] = [];
+  private lastFoliageCullX = Number.NaN;
+  private lastFoliageCullZ = Number.NaN;
+  private lastFoliageBudgetKey = '';
   private readonly colorScratch = new THREE.Color();
 
   // Composite Landmark Props
@@ -117,16 +172,44 @@ export class ThreeWorld {
   private readonly signpostGroups: { group: THREE.Group; board: THREE.Mesh }[] = [];
   private altarGroup!: THREE.Group;
   private altarCrystal!: THREE.Mesh;
+  private altarRuneOrbs!: THREE.Mesh;
   private altarHalo!: THREE.Mesh;
   private altarRing!: THREE.Mesh;
   private portalGroup!: THREE.Group;
-  private portalInner!: THREE.Mesh;
+  private portalApertureMesh!: THREE.Mesh;
+  private portalVortexDisc!: THREE.Mesh;
+  private portalRuneAccentMesh!: THREE.Mesh;
+  private portalFloorRing!: THREE.Mesh;
   private portalHalo!: THREE.Mesh;
-  private portalRing!: THREE.Mesh;
+  private portalWindowMat!: THREE.ShaderMaterial;
+  private portalFallbackMat!: THREE.MeshBasicMaterial;
+  private readonly portalWindowUniforms = {
+    uTime: { value: 0 },
+    uPreviewTex: { value: null as THREE.Texture | null },
+    uTint: { value: new THREE.Color(0x38bdf8) },
+    uLocked: { value: 0 },
+  };
+  private portalWindow!: ThreePortalWindow;
+  private portalWindowEnabledLast = false;
+  private portalPreviewWorldLast: WorldId | null = null;
+  private lastPortalHandoffCount = 0;
+  private lastPortalStatus: PortalWindowRenderStatus = {
+    texture: null,
+    rtAllocated: false,
+    rtActive: false,
+    preloadedWorld: null,
+    prebakedChunks: 0,
+    targetWeather: null,
+    targetSunStrength: null,
+  };
   private gateGroup!: THREE.Group;
   private gateVortex!: THREE.Mesh;
   private boardGroup!: THREE.Group;
+  private boardLanternMat!: THREE.MeshStandardMaterial;
+  private boardPanelTex: THREE.CanvasTexture | null = null;
   private safeRing!: THREE.Mesh;
+  private readonly landmarkGeosToDispose: THREE.BufferGeometry[] = [];
+  private readonly landmarkMatsToDispose: THREE.Material[] = [];
 
   // Boss arena sigils + dynamic combat warnings/telegraphs
   private readonly arenaRingPool: THREE.Mesh[] = [];
@@ -144,154 +227,647 @@ export class ThreeWorld {
     this.chunkGeo = new THREE.PlaneGeometry(CHUNK_TILES, CHUNK_TILES);
     this.chunkGeo.rotateX(-Math.PI / 2);
 
-    this.waterMat = new THREE.MeshPhysicalMaterial({
-      color: 0x1d6f96,
+    // Upgraded stylized water (MeshStandardMaterial avoids expensive clearcoat pass while adding depth tint,
+    // animated shoreline foam, crossing caustics, Fresnel sky reflection, rain ripples & real shadow readability)
+    this.waterMat = new THREE.MeshStandardMaterial({
+      color: 0x0e6ba0,
       normalMap: textures.waterNormalMap,
-      normalScale: new THREE.Vector2(0.88, 0.88),
-      roughness: 0.08,
-      metalness: 0.16,
-      clearcoat: 0.96,
-      clearcoatRoughness: 0.06,
-      ior: 1.333,
-      reflectivity: 0.95,
-      envMapIntensity: 1.72,
+      normalScale: new THREE.Vector2(0.72, 0.72),
+      roughness: 0.16,
+      metalness: 0.14,
+      envMapIntensity: 1.45,
       transparent: true,
-      opacity: 0.82,
+      opacity: 0.84,
+      depthWrite: false,
     });
+    this.waterMat.customProgramCacheKey = () => 'omnige-hd2d-water-v4';
     this.waterMat.onBeforeCompile = (shader) => {
       shader.uniforms.uTime = this.waterUniforms.uTime;
       shader.uniforms.uSunDir = this.waterUniforms.uSunDir;
       shader.uniforms.uSunColor = this.waterUniforms.uSunColor;
+      shader.uniforms.uShallowColor = this.waterUniforms.uShallowColor;
+      shader.uniforms.uFoamColor = this.waterUniforms.uFoamColor;
       shader.uniforms.uSpecularStrength = this.waterUniforms.uSpecularStrength;
       shader.uniforms.uWetness = this.waterUniforms.uWetness;
+      shader.uniforms.uRtStrength = this.waterUniforms.uRtStrength;
 
       shader.vertexShader =
-        'varying vec3 vWaterWorldPos;\n' +
-        shader.vertexShader.replace(
-          '#include <project_vertex>',
-          `
-          #include <project_vertex>
-          vWaterWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-          `
-        );
+        `
+        attribute float aShore;
+        uniform float uTime;
+        varying vec3 vWaterWorldPos;
+        varying float vShore;
+        ` +
+        shader.vertexShader
+          .replace(
+            '#include <begin_vertex>',
+            `
+            #include <begin_vertex>
+            vShore = aShore;
+            vec4 wPosPre = modelMatrix * vec4(transformed, 1.0);
+            float swellMask = 1.0 - smoothstep(0.32, 0.96, aShore);
+            transformed.y += (sin(wPosPre.x * 1.4 + uTime * 1.25) * 0.008 + cos(wPosPre.z * 1.65 - uTime * 1.0) * 0.007) * swellMask;
+            `
+          )
+          .replace(
+            '#include <project_vertex>',
+            `
+            #include <project_vertex>
+            vWaterWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+            `
+          );
 
       shader.fragmentShader =
         `
         uniform float uTime;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
+        uniform vec3 uShallowColor;
+        uniform vec3 uFoamColor;
         uniform float uSpecularStrength;
         uniform float uWetness;
+        uniform float uRtStrength;
         varying vec3 vWaterWorldPos;
+        varying float vShore;
         ` +
-        shader.fragmentShader.replace(
-          '#include <emissivemap_fragment>',
-          `
-          #include <emissivemap_fragment>
-          if (uSpecularStrength > 0.01) {
+        shader.fragmentShader
+          .replace(
+            '#include <color_fragment>',
+            `
+            #include <color_fragment>
+            vec2 wpC = vWaterWorldPos.xz;
+            // Isotropic organic warp so ripples & foam never align into diagonal zebra bands
+            float warpA = sin(wpC.x * 1.7 + wpC.y * 0.8 + uTime * 0.72) * 0.5 + 0.5;
+            float warpB = cos(wpC.x * -0.9 + wpC.y * 1.9 - uTime * 0.64) * 0.5 + 0.5;
+            float organic = (warpA + warpB) * 0.5;
+
+            // Smooth jewel depth absorption: sapphire basin -> luminous aquamarine shelf
+            float shallow = smoothstep(0.06, 0.98, vShore);
+            diffuseColor.rgb = mix(diffuseColor.rgb, uShallowColor, shallow * 0.58);
+            diffuseColor.rgb *= 0.94 + organic * 0.12;
+
+            // Delicate broken sea-foam hairline right along bank edges (zero chalky thick borders!)
+            float foamBreak = smoothstep(0.32, 0.76, sin(wpC.x * 4.1 - wpC.y * 2.9 + uTime * 1.15) * 0.5 + 0.5)
+              * smoothstep(0.24, 0.72, cos(wpC.x * 2.4 + wpC.y * 4.7 - uTime * 0.95) * 0.5 + 0.5);
+            float shoreNoise = (organic - 0.5) * 0.14;
+            float foamHairline = smoothstep(0.84, 0.995, vShore + shoreNoise) * (0.45 + 0.55 * foamBreak);
+            float rippleRing = smoothstep(0.86, 0.97, sin(vShore * 5.2 - uTime * 1.35 + organic * 3.1)) * smoothstep(0.45, 0.82, vShore) * (1.0 - smoothstep(0.92, 1.0, vShore)) * 0.24 * foamBreak;
+            float foamMask = clamp(foamHairline * 0.54 + rippleRing, 0.0, 0.60);
+            diffuseColor.rgb = mix(diffuseColor.rgb, uFoamColor, foamMask);
+
+            // Crystal-clear transparency over shallows so underwater stone bed & cast shadows stay legible
+            diffuseColor.a = clamp(mix(0.86, 0.68, shallow * 0.75) + foamMask * 0.16, 0.58, 0.92);
+            `
+          )
+          .replace(
+            '#include <emissivemap_fragment>',
+            `
+            #include <emissivemap_fragment>
             vec2 wp = vWaterWorldPos.xz;
-            float w1 = sin(wp.x * 2.9 + uTime * 1.65 + cos(wp.y * 2.1 - uTime * 1.1));
-            float w2 = cos(wp.y * 3.7 - uTime * 1.95 + sin(wp.x * 2.6 + uTime * 0.9));
-            float rainRipple = sin(wp.x * 9.5 + uTime * 4.8) * cos(wp.y * 9.2 - uTime * 4.2) * uWetness * 0.18;
-            vec3 rippleN = normalize(vec3((w1 + rainRipple) * 0.14, 1.0, (w2 + rainRipple) * 0.14));
+            // Rotated non-orthogonal wave domains for cellular sunlit caustic web (no linear stripes!)
+            vec2 p1 = vec2(wp.x * 2.25 + wp.y * 1.05, -wp.x * 1.05 + wp.y * 2.25);
+            vec2 p2 = vec2(wp.x * 1.65 - wp.y * 2.15,  wp.x * 2.15 + wp.y * 1.65);
+            float w1 = sin(p1.x + sin(p2.y * 0.75 + uTime * 0.95) * 0.85 + uTime * 1.05);
+            float w2 = cos(p2.x + cos(p1.y * 0.80 - uTime * 0.85) * 0.85 - uTime * 1.15);
+            float rainRipple = sin(wp.x * 9.8 + uTime * 5.2) * cos(wp.y * 9.4 - uTime * 4.5) * uWetness * 0.2;
+            vec3 rippleN = normalize(vec3((w1 + rainRipple) * 0.13, 1.0, (w2 + rainRipple) * 0.13));
             vec3 viewDirW = normalize(cameraPosition - vWaterWorldPos);
-            vec3 halfV = normalize(normalize(uSunDir) + viewDirW);
-            float ndh = max(0.0, dot(rippleN, halfV));
-            float broadSheen = pow(ndh, 24.0) * 0.24;
-            float sparkleGlint = pow(ndh, 130.0) * 1.55;
-            float causticBand = smoothstep(0.65, 0.98, 0.5 + 0.5 * sin(wp.x * 1.8 + wp.y * 1.4 - uTime * 1.4));
-            totalEmissiveRadiance += uSunColor * (broadSheen + sparkleGlint * (0.45 + 0.55 * causticBand)) * uSpecularStrength;
-          }
+            float fresnel = pow(1.0 - max(0.0, dot(rippleN, viewDirW)), 3.2);
+
+            // Bright delicate cellular caustic filaments dancing brightest over shallow sand
+            float cellA = abs(sin(p1.x * 0.85 + w2 * 0.55 + uTime * 0.65));
+            float cellB = abs(cos(p2.y * 0.88 - w1 * 0.55 - uTime * 0.58));
+            float causticWeb = pow(1.0 - clamp(cellA * cellB, 0.0, 1.0), 3.4);
+            float causticMask = mix(0.24, 0.68, smoothstep(0.08, 0.92, vShore));
+            totalEmissiveRadiance += mix(uShallowColor, uSunColor, 0.30) * causticWeb * causticMask * (0.14 + 0.22 * uSpecularStrength);
+
+            // Sky Fresnel reflection & pinpoint water glints
+            if (uSpecularStrength > 0.01 || uRtStrength > 0.01) {
+              vec3 halfV = normalize(normalize(uSunDir) + viewDirW);
+              float ndh = max(0.0, dot(rippleN, halfV));
+              float broadSheen = pow(ndh, 28.0) * 0.18;
+              float sparkleGlint = pow(ndh, 136.0) * 1.55;
+              totalEmissiveRadiance += uSunColor * (broadSheen + sparkleGlint * (0.35 + 0.65 * causticWeb)) * uSpecularStrength;
+              vec3 skyReflect = mix(vec3(0.08, 0.26, 0.54), uSunColor * 0.95, smoothstep(0.20, 0.88, uSunDir.y));
+              totalEmissiveRadiance += skyReflect * fresnel * (0.14 + uRtStrength * 0.36);
+            }
+            `
+          );
+    };
+
+    // Composite stylized 3D trees (merged roots/trunk/branches + multi-tier sunlit AO canopy = 2 draw calls instead of 4!)
+    const { woodGeo, canopyGeo } = buildTreeGeometries();
+    this.treeWoodMat = new THREE.MeshStandardMaterial({
+      color: 0x5c3a22,
+      vertexColors: true,
+      roughness: 0.92,
+      metalness: 0.02,
+    });
+    this.treeCanopyMat = new THREE.MeshStandardMaterial({
+      color: 0x3da84f,
+      vertexColors: true,
+      roughness: 0.74,
+      metalness: 0.02,
+    });
+    this.applyTreeSwayShader(this.treeWoodMat, false);
+    this.applyTreeSwayShader(this.treeCanopyMat, false);
+
+    this.treeCanopyDepthMat = new THREE.MeshDepthMaterial({
+      depthPacking: THREE.RGBADepthPacking,
+    });
+    this.applyTreeSwayShader(this.treeCanopyDepthMat, true);
+
+    this.treeWoodMesh = new THREE.InstancedMesh(woodGeo, this.treeWoodMat, MAX_VISIBLE_TREES);
+    this.treeCanopyMesh = new THREE.InstancedMesh(canopyGeo, this.treeCanopyMat, MAX_VISIBLE_TREES);
+    this.treeCanopyMesh.customDepthMaterial = this.treeCanopyDepthMat;
+    this.colorScratch.setHex(0xffffff);
+    for (let i = 0; i < MAX_VISIBLE_TREES; i++) {
+      this.treeWoodMesh.setColorAt(i, this.colorScratch);
+      this.treeCanopyMesh.setColorAt(i, this.colorScratch);
+    }
+    for (const im of [this.treeWoodMesh, this.treeCanopyMesh]) {
+      im.castShadow = true;
+      im.receiveShadow = true;
+      im.frustumCulled = false;
+      im.count = 0;
+      this.root.add(im);
+    }
+
+    // Composite hard-faceted stratified rock outcrop cluster (1 draw call instead of 2!)
+    const rockGeo = buildRockClusterGeometry();
+    this.rockMat = new THREE.MeshStandardMaterial({
+      color: 0x6c7a89,
+      vertexColors: true,
+      roughness: 0.84,
+      metalness: 0.08,
+    });
+    this.applyRockMossShader(this.rockMat);
+
+    this.rockClusterMesh = new THREE.InstancedMesh(rockGeo, this.rockMat, MAX_VISIBLE_ROCKS);
+    for (let i = 0; i < MAX_VISIBLE_ROCKS; i++) {
+      this.rockClusterMesh.setColorAt(i, this.colorScratch);
+    }
+    this.rockClusterMesh.castShadow = true;
+    this.rockClusterMesh.receiveShadow = true;
+    this.rockClusterMesh.frustumCulled = false;
+    this.rockClusterMesh.count = 0;
+    this.root.add(this.rockClusterMesh);
+
+    this.initFoliageInstances();
+    this.initLandmarkProps(textures);
+    this.portalWindow = new ThreePortalWindow({
+      textures,
+      chunkGeo: this.chunkGeo,
+      treeWoodGeo: woodGeo,
+      treeCanopyGeo: canopyGeo,
+      rockGeo,
+      terrainNormalScale: this.terrainNormalScale,
+    });
+    this.root.add(this.chunkGroup, this.propGroup, this.sigilGroup);
+    scene.add(this.root);
+  }
+
+  private applyTreeSwayShader(
+    mat: THREE.MeshStandardMaterial | THREE.MeshDepthMaterial,
+    isDepth: boolean
+  ): void {
+    mat.customProgramCacheKey = () => (isDepth ? 'omnige-hd2d-tree-depth-sway-v1' : 'omnige-hd2d-tree-sway-v1');
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = this.treeUniforms.uTime;
+      shader.uniforms.uWindStrength = this.treeUniforms.uWindStrength;
+      shader.uniforms.uWindBias = this.treeUniforms.uWindBias;
+
+      shader.vertexShader =
+        `
+        uniform float uTime;
+        uniform float uWindStrength;
+        uniform float uWindBias;
+        ` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `
+          #include <begin_vertex>
+          #ifdef USE_INSTANCING
+            vec3 treeOrigin = instanceMatrix[3].xyz;
+          #else
+            vec3 treeOrigin = vec3(0.0);
+          #endif
+          // Strictly anchored at root base (y <= 0.2 stays motionless so trunks never slide)
+          float hTree = clamp((position.y - 0.18) / 2.1, 0.0, 1.0);
+          float bendTree = hTree * hTree;
+          float phase = treeOrigin.x * 0.43 + treeOrigin.z * 0.37;
+          float gust = sin(uTime * (1.25 + uWindStrength * 1.1) + phase) * 0.068;
+          float leafFlutter = cos(uTime * 2.6 + position.x * 2.1 + phase) * 0.018;
+          float treeSwayX = (gust + leafFlutter) * (0.45 + uWindStrength * 0.85) + uWindBias * 0.28;
+          transformed.x += treeSwayX * bendTree;
+          transformed.z += treeSwayX * 0.38 * bendTree;
           `
         );
     };
+  }
 
-    // Instanced 3-Tier Trees & Faceted Stratified Rocks (low-poly stylized HD-2D geometry: ~4x fewer triangles!)
-    const trunkGeo = new THREE.CylinderGeometry(0.11, 0.24, 1.04, 6);
-    trunkGeo.translate(0, 0.52, 0);
-    const leafGeoA = new THREE.IcosahedronGeometry(0.72, 0);
-    leafGeoA.scale(1.1, 0.84, 1.06);
-    leafGeoA.translate(0, 1.26, 0);
-    const leafGeoMid = new THREE.DodecahedronGeometry(0.56, 0);
-    leafGeoMid.scale(1.04, 0.88, 1.0);
-    leafGeoMid.translate(-0.22, 1.56, 0.14);
-    const leafGeoB = new THREE.IcosahedronGeometry(0.49, 0);
-    leafGeoB.scale(0.96, 0.92, 0.96);
-    leafGeoB.translate(0.15, 1.84, -0.09);
+  private applyRockMossShader(mat: THREE.MeshStandardMaterial): void {
+    mat.customProgramCacheKey = () => 'omnige-hd2d-rock-moss-v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uMossColor = this.rockUniforms.uMossColor;
+      shader.uniforms.uMossStrength = this.rockUniforms.uMossStrength;
 
-    this.treeTrunkMat = new THREE.MeshStandardMaterial({
-      color: 0x5c3a21,
-      normalMap: textures.terrainNormalMap,
-      normalScale: new THREE.Vector2(0.55, 0.55),
-      roughness: 0.9,
+      shader.vertexShader =
+        `
+        varying vec3 vRockLocalPos;
+        varying vec3 vRockWorldNorm;
+        ` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `
+          #include <begin_vertex>
+          vRockLocalPos = position;
+          #ifdef USE_INSTANCING
+            vRockWorldNorm = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);
+          #else
+            vRockWorldNorm = normalize(mat3(modelMatrix) * objectNormal);
+          #endif
+          `
+        );
+
+      shader.fragmentShader =
+        `
+        uniform vec3 uMossColor;
+        uniform float uMossStrength;
+        varying vec3 vRockLocalPos;
+        varying vec3 vRockWorldNorm;
+        ` +
+        shader.fragmentShader.replace(
+          '#include <color_fragment>',
+          `
+          #include <color_fragment>
+          float upFace = smoothstep(0.56, 0.9, vRockWorldNorm.y);
+          float ledgeH = smoothstep(0.18, 0.42, vRockLocalPos.y);
+          float mossNoise = 0.65 + 0.35 * sin(vRockLocalPos.x * 7.5 + vRockLocalPos.z * 6.2);
+          float mossMask = clamp(upFace * ledgeH * mossNoise * uMossStrength, 0.0, 0.72);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uMossColor, mossMask);
+          `
+        );
+    };
+  }
+
+  private applyFoliageWindShader(mat: THREE.MeshStandardMaterial): void {
+    mat.customProgramCacheKey = () => 'omnige-hd2d-foliage-wind-v2';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = this.foliageUniforms.uTime;
+      shader.uniforms.uWindStrength = this.foliageUniforms.uWindStrength;
+      shader.uniforms.uWindBias = this.foliageUniforms.uWindBias;
+
+      shader.vertexShader =
+        `
+        uniform float uTime;
+        uniform float uWindStrength;
+        uniform float uWindBias;
+        ` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `
+          #include <begin_vertex>
+          #ifdef USE_INSTANCING
+            vec3 instOrigin = instanceMatrix[3].xyz;
+          #else
+            vec3 instOrigin = vec3(0.0);
+          #endif
+          float hNorm = clamp(position.y / 0.42, 0.0, 1.0);
+          float bend = hNorm * hNorm;
+          float gustWave = sin(uTime * (1.8 + uWindStrength * 1.6) + instOrigin.x * 0.62 + instOrigin.z * 0.44);
+          float flutter = cos(uTime * 3.3 + instOrigin.x * 1.9 - instOrigin.z * 1.6) * 0.28;
+          float sway = (gustWave * 0.062 + flutter * 0.024) * (0.5 + uWindStrength * 0.95) + uWindBias * 0.1;
+          transformed.x += sway * bend;
+          transformed.z += sway * 0.42 * bend;
+          `
+        );
+
+      // Translucent foliage lighting: never negate upward-biased normals on back faces of DoubleSide blades/petals
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_begin>',
+        THREE.ShaderChunk.normal_fragment_begin.replace(
+          'normal *= faceDirection;',
+          '// Keep skyward foliage normal unflipped for soft translucent back-face shading'
+        )
+      );
+    };
+  }
+
+  private buildGrassTuftGeometry(): THREE.BufferGeometry {
+    // 5 gracefully arched, tapered 3D blades radiating around the tuft origin with root-to-tip AO colors
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const colors: number[] = [];
+    const indices: number[] = [];
+
+    const blades = [
+      { ang: 0.0, offsetR: 0.04, h: 0.36, w: 0.046, lean: 0.12 },
+      { ang: 1.28, offsetR: 0.05, h: 0.31, w: 0.042, lean: 0.14 },
+      { ang: 2.52, offsetR: 0.045, h: 0.42, w: 0.048, lean: 0.16 },
+      { ang: 3.84, offsetR: 0.055, h: 0.29, w: 0.04, lean: 0.11 },
+      { ang: 5.05, offsetR: 0.04, h: 0.34, w: 0.044, lean: 0.15 },
+    ];
+
+    const pushVert = (
+      vx: number,
+      vy: number,
+      vz: number,
+      nx: number,
+      ny: number,
+      nz: number,
+      cr: number,
+      cg: number,
+      cb: number
+    ) => {
+      positions.push(vx, vy, vz);
+      normals.push(nx, ny, nz);
+      colors.push(cr, cg, cb);
+    };
+
+    let vBase = 0;
+    for (const b of blades) {
+      const ca = Math.cos(b.ang);
+      const sa = Math.sin(b.ang);
+      // Tangent perpendicular to blade lean direction (forms curved blade width)
+      const tx = -sa;
+      const tz = ca;
+      const bx = ca * b.offsetR;
+      const bz = sa * b.offsetR;
+
+      // Soft upward-biased normal catches directional sun & hemisphere sky fill nicely
+      const nx = ca * 0.28;
+      const ny = 0.92;
+      const nz = sa * 0.28;
+
+      const w0 = b.w;
+      const w1 = b.w * 0.68;
+      const y1 = b.h * 0.52;
+      const l1 = b.lean * 0.34;
+      const y2 = b.h;
+      const l2 = b.lean;
+
+      // Root (soft natural grassy AO without harsh black base)
+      pushVert(bx - tx * w0, 0, bz - tz * w0, nx, ny, nz, 0.62, 0.72, 0.52);
+      pushVert(bx + tx * w0, 0, bz + tz * w0, nx, ny, nz, 0.62, 0.72, 0.52);
+      // Mid (fresh meadow green)
+      pushVert(bx + ca * l1 - tx * w1, y1, bz + sa * l1 - tz * w1, nx, ny, nz, 0.88, 0.96, 0.74);
+      pushVert(bx + ca * l1 + tx * w1, y1, bz + sa * l1 + tz * w1, nx, ny, nz, 0.88, 0.96, 0.74);
+      // Tip (sunlit chartreuse sheen)
+      pushVert(bx + ca * l2, y2, bz + sa * l2, nx * 0.6, 0.96, nz * 0.6, 1.12, 1.18, 0.86);
+
+      indices.push(vBase + 0, vBase + 1, vBase + 3);
+      indices.push(vBase + 0, vBase + 3, vBase + 2);
+      indices.push(vBase + 2, vBase + 3, vBase + 4);
+      vBase += 5;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.setIndex(indices);
+    geo.computeBoundingSphere();
+    return geo;
+  }
+
+  private buildFlowerClusterGeometries(): {
+    stemGeo: THREE.BufferGeometry;
+    petalGeo: THREE.BufferGeometry;
+    centerGeo: THREE.BufferGeometry;
+  } {
+    // 3 organic flower heads per cluster so each bloom reads clearly at HD-2D camera distance
+    const flowers = [
+      { ox: 0.0, oz: 0.0, h: 0.41, tipDx: 0.02, tipDz: 0.05, r: 0.125, tiltX: 0.52, rotY: 0.2 },
+      { ox: -0.17, oz: 0.1, h: 0.32, tipDx: -0.05, tipDz: 0.04, r: 0.104, tiltX: 0.6, rotY: 1.5 },
+      { ox: 0.16, oz: -0.08, h: 0.29, tipDx: 0.06, tipDz: -0.02, r: 0.098, tiltX: 0.48, rotY: 2.7 },
+    ];
+
+    const sPos: number[] = [];
+    const sNorm: number[] = [];
+    const sCol: number[] = [];
+    const sIdx: number[] = [];
+
+    const pPos: number[] = [];
+    const pNorm: number[] = [];
+    const pCol: number[] = [];
+    const pIdx: number[] = [];
+
+    const cPos: number[] = [];
+    const cNorm: number[] = [];
+    const cCol: number[] = [];
+    const cIdx: number[] = [];
+
+    const addTri = (
+      arrP: number[],
+      arrN: number[],
+      arrC: number[],
+      arrI: number[],
+      ax: number,
+      ay: number,
+      az: number,
+      bx: number,
+      by: number,
+      bz: number,
+      cx: number,
+      cy: number,
+      cz: number,
+      nx: number,
+      ny: number,
+      nz: number,
+      colA: [number, number, number],
+      colB: [number, number, number],
+      colC: [number, number, number]
+    ) => {
+      const base = arrP.length / 3;
+      arrP.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      arrN.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+      arrC.push(colA[0], colA[1], colA[2], colB[0], colB[1], colB[2], colC[0], colC[1], colC[2]);
+      arrI.push(base, base + 1, base + 2);
+    };
+
+    for (const f of flowers) {
+      const tipX = f.ox + f.tipDx;
+      const tipY = f.h;
+      const tipZ = f.oz + f.tipDz;
+
+      // Crossed slender 3D stem ribbon (2 orthogonal tapered quads for visible thickness from every angle)
+      for (let side = 0; side < 2; side++) {
+        const sx = side === 0 ? 0.015 : 0;
+        const sz = side === 0 ? 0 : 0.015;
+        const nX = side === 0 ? 0 : 1;
+        const nZ = side === 0 ? 1 : 0;
+        const base = sPos.length / 3;
+        sPos.push(
+          f.ox - sx, 0, f.oz - sz,
+          f.ox + sx, 0, f.oz + sz,
+          tipX + sx * 0.7, tipY, tipZ + sz * 0.7,
+          tipX - sx * 0.7, tipY, tipZ - sz * 0.7
+        );
+        sNorm.push(nX * 0.35, 0.9, nZ * 0.35, nX * 0.35, 0.9, nZ * 0.35, nX * 0.35, 0.9, nZ * 0.35, nX * 0.35, 0.9, nZ * 0.35);
+        sCol.push(0.58, 0.72, 0.48, 0.58, 0.72, 0.48, 0.94, 1.02, 0.8, 0.94, 1.02, 0.8);
+        sIdx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      }
+
+      // Two small arched basal leaves near the ground
+      for (let lf = 0; lf < 2; lf++) {
+        const la = f.rotY + lf * Math.PI + 0.4;
+        const lca = Math.cos(la);
+        const lsa = Math.sin(la);
+        const ltx = -lsa * 0.032;
+        const ltz = lca * 0.032;
+        addTri(
+          sPos, sNorm, sCol, sIdx,
+          f.ox - ltx, 0.01, f.oz - ltz,
+          f.ox + ltx, 0.01, f.oz + ltz,
+          f.ox + lca * 0.13, 0.09, f.oz + lsa * 0.13,
+          lca * 0.25, 0.94, lsa * 0.25,
+          [0.44, 0.58, 0.38],
+          [0.44, 0.58, 0.38],
+          [0.95, 1.05, 0.78]
+        );
+      }
+
+      // Tilted local frame so blossom faces sky + camera gracefully
+      const ct = Math.cos(f.tiltX);
+      const st = Math.sin(f.tiltX);
+      const toWorld = (lx: number, ly: number, lz: number): [number, number, number] => [
+        tipX + lx,
+        tipY + ly * ct - lz * st,
+        tipZ + ly * st + lz * ct,
+      ];
+
+      // 5 cupped 3D petals (two-triangle diamond blades slightly cupped upward)
+      const petalCount = 5;
+      for (let p = 0; p < petalCount; p++) {
+        const a = f.rotY + (p * TAU) / petalCount;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        const tx = -sa;
+        const tz = ca;
+        const pRoot = toWorld(ca * f.r * 0.16, 0.0, sa * f.r * 0.16);
+        const pL = toWorld(ca * f.r * 0.58 - tx * f.r * 0.34, 0.022, sa * f.r * 0.58 - tz * f.r * 0.34);
+        const pR = toWorld(ca * f.r * 0.58 + tx * f.r * 0.34, 0.022, sa * f.r * 0.58 + tz * f.r * 0.34);
+        const pTip = toWorld(ca * f.r * 1.04, 0.042, sa * f.r * 1.04);
+
+        const base = pPos.length / 3;
+        // Strictly CCW upward-facing winding (pRoot -> pR -> pTip -> pL) so petals catch sky & sun cleanly
+        pPos.push(...pRoot, ...pR, ...pTip, ...pL);
+        // Upward-facing soft normals keep petals luminous under morning/noon sun
+        pNorm.push(0, 0.9, 0.42, 0, 0.92, 0.38, 0, 0.94, 0.34, 0, 0.92, 0.38);
+        pCol.push(0.86, 0.86, 0.86, 1.0, 1.0, 1.0, 1.1, 1.1, 1.1, 1.0, 1.0, 1.0);
+        pIdx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      }
+
+      // 5-sided raised golden stamen center dome (strictly CCW outward/upward-facing: v1 -> v0 -> apex)
+      const cr = f.r * 0.3;
+      const apex = toWorld(0, 0.044, 0);
+      for (let p = 0; p < petalCount; p++) {
+        const a0 = f.rotY + (p * TAU) / petalCount;
+        const a1 = f.rotY + ((p + 1) * TAU) / petalCount;
+        const v0 = toWorld(Math.cos(a0) * cr, 0.012, Math.sin(a0) * cr);
+        const v1 = toWorld(Math.cos(a1) * cr, 0.012, Math.sin(a1) * cr);
+        addTri(
+          cPos, cNorm, cCol, cIdx,
+          v1[0], v1[1], v1[2],
+          v0[0], v0[1], v0[2],
+          apex[0], apex[1], apex[2],
+          0, 0.92, 0.38,
+          [0.9, 0.9, 0.84],
+          [0.9, 0.9, 0.84],
+          [1.14, 1.14, 1.02]
+        );
+      }
+    }
+
+    const stemGeo = new THREE.BufferGeometry();
+    stemGeo.setAttribute('position', new THREE.Float32BufferAttribute(sPos, 3));
+    stemGeo.setAttribute('normal', new THREE.Float32BufferAttribute(sNorm, 3));
+    stemGeo.setAttribute('color', new THREE.Float32BufferAttribute(sCol, 3));
+    stemGeo.setIndex(sIdx);
+    stemGeo.computeBoundingSphere();
+
+    const petalGeo = new THREE.BufferGeometry();
+    petalGeo.setAttribute('position', new THREE.Float32BufferAttribute(pPos, 3));
+    petalGeo.setAttribute('normal', new THREE.Float32BufferAttribute(pNorm, 3));
+    petalGeo.setAttribute('color', new THREE.Float32BufferAttribute(pCol, 3));
+    petalGeo.setIndex(pIdx);
+    petalGeo.computeBoundingSphere();
+
+    const centerGeo = new THREE.BufferGeometry();
+    centerGeo.setAttribute('position', new THREE.Float32BufferAttribute(cPos, 3));
+    centerGeo.setAttribute('normal', new THREE.Float32BufferAttribute(cNorm, 3));
+    centerGeo.setAttribute('color', new THREE.Float32BufferAttribute(cCol, 3));
+    centerGeo.setIndex(cIdx);
+    centerGeo.computeBoundingSphere();
+
+    return { stemGeo, petalGeo, centerGeo };
+  }
+
+  private initFoliageInstances(): void {
+    const grassGeo = this.buildGrassTuftGeometry();
+    this.grassMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.78,
       metalness: 0.02,
+      side: THREE.DoubleSide,
     });
-    this.treeLeafMat = new THREE.MeshStandardMaterial({
-      color: 0x1d5e31,
-      normalMap: textures.terrainNormalMap,
-      normalScale: new THREE.Vector2(0.45, 0.45),
-      roughness: 0.84,
-      metalness: 0.03,
-    });
-    this.treeLeafTopMat = new THREE.MeshStandardMaterial({
-      color: 0x52c762,
-      normalMap: textures.terrainNormalMap,
-      normalScale: new THREE.Vector2(0.35, 0.35),
-      roughness: 0.74,
-      metalness: 0.03,
-    });
+    this.applyFoliageWindShader(this.grassMat);
+    this.grassTuftMesh = new THREE.InstancedMesh(grassGeo, this.grassMat, GRASS_MAX_VISIBLE_TUFTS);
+    this.grassTuftMesh.receiveShadow = true;
+    this.grassTuftMesh.castShadow = false;
+    this.grassTuftMesh.frustumCulled = false;
+    this.grassTuftMesh.count = 0;
 
-    this.treeTrunks = new THREE.InstancedMesh(trunkGeo, this.treeTrunkMat, MAX_VISIBLE_TREES);
-    this.treeLowerCrowns = new THREE.InstancedMesh(leafGeoA, this.treeLeafMat, MAX_VISIBLE_TREES);
-    this.treeMidCrowns = new THREE.InstancedMesh(leafGeoMid, this.treeLeafMat, MAX_VISIBLE_TREES);
-    this.treeUpperCrowns = new THREE.InstancedMesh(leafGeoB, this.treeLeafTopMat, MAX_VISIBLE_TREES);
+    const { stemGeo, petalGeo, centerGeo } = this.buildFlowerClusterGeometries();
+    this.flowerStemMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.8,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+    });
+    this.flowerPetalMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.62,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+    });
+    this.flowerCenterMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.68,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+    });
+    this.applyFoliageWindShader(this.flowerStemMat);
+    this.applyFoliageWindShader(this.flowerPetalMat);
+    this.applyFoliageWindShader(this.flowerCenterMat);
+
+    this.flowerStemMesh = new THREE.InstancedMesh(stemGeo, this.flowerStemMat, FLOWER_MAX_VISIBLE_CLUSTERS);
+    this.flowerPetalMesh = new THREE.InstancedMesh(petalGeo, this.flowerPetalMat, FLOWER_MAX_VISIBLE_CLUSTERS);
+    this.flowerCenterMesh = new THREE.InstancedMesh(centerGeo, this.flowerCenterMat, FLOWER_MAX_VISIBLE_CLUSTERS);
+
     this.colorScratch.setHex(0xffffff);
-    for (let i = 0; i < MAX_VISIBLE_TREES; i++) {
-      this.treeLowerCrowns.setColorAt(i, this.colorScratch);
-      this.treeMidCrowns.setColorAt(i, this.colorScratch);
-      this.treeUpperCrowns.setColorAt(i, this.colorScratch);
+    for (let i = 0; i < GRASS_MAX_VISIBLE_TUFTS; i++) {
+      this.grassTuftMesh.setColorAt(i, this.colorScratch);
     }
-    for (const im of [this.treeTrunks, this.treeLowerCrowns, this.treeMidCrowns, this.treeUpperCrowns]) {
-      im.castShadow = true;
+    for (let i = 0; i < FLOWER_MAX_VISIBLE_CLUSTERS; i++) {
+      this.flowerStemMesh.setColorAt(i, this.colorScratch);
+      this.flowerPetalMesh.setColorAt(i, this.colorScratch);
+      this.flowerCenterMesh.setColorAt(i, this.colorScratch);
+    }
+
+    for (const im of [this.flowerStemMesh, this.flowerPetalMesh, this.flowerCenterMesh]) {
       im.receiveShadow = true;
+      im.castShadow = false;
       im.frustumCulled = false;
       im.count = 0;
-      this.root.add(im);
     }
 
-    const rockGeoA = new THREE.DodecahedronGeometry(0.52, 0);
-    rockGeoA.scale(1.16, 0.8, 0.96);
-    rockGeoA.translate(0, 0.3, 0);
-    const rockGeoB = new THREE.OctahedronGeometry(0.32, 0);
-    rockGeoB.rotateZ(0.35);
-    rockGeoB.scale(0.95, 1.15, 0.9);
-    rockGeoB.translate(0.34, 0.22, 0.2);
-    this.rockMat = new THREE.MeshStandardMaterial({
-      color: 0x64748b,
-      normalMap: textures.terrainNormalMap,
-      normalScale: new THREE.Vector2(0.6, 0.6),
-      roughnessMap: textures.terrainRoughnessMap,
-      roughness: 0.86,
-      metalness: 0.1,
-    });
-
-    this.rockPrimary = new THREE.InstancedMesh(rockGeoA, this.rockMat, MAX_VISIBLE_ROCKS);
-    this.rockSecondary = new THREE.InstancedMesh(rockGeoB, this.rockMat, MAX_VISIBLE_ROCKS);
-    for (let i = 0; i < MAX_VISIBLE_ROCKS; i++) {
-      this.rockPrimary.setColorAt(i, this.colorScratch);
-      this.rockSecondary.setColorAt(i, this.colorScratch);
-    }
-    for (const im of [this.rockPrimary, this.rockSecondary]) {
-      im.castShadow = true;
-      im.receiveShadow = true;
-      im.frustumCulled = false;
-      im.count = 0;
-      this.root.add(im);
-    }
-
-    this.initLandmarkProps(textures);
-    this.root.add(this.chunkGroup, this.propGroup, this.sigilGroup);
-    scene.add(this.root);
+    this.root.add(this.grassTuftMesh, this.flowerStemMesh, this.flowerPetalMesh, this.flowerCenterMesh);
   }
 
   private initLandmarkProps(textures: ProceduralTextureBank): void {
@@ -483,123 +1059,284 @@ export class ThreeWorld {
       this.signpostGroups.push({ group: g, board });
     }
 
-    // 4. Ancient Altar (stepped stone dais + 4 mini rune pylons + spinning ground magic circle + crystal core)
+    // 4. Ancient Awakening Altar (multi-stepped octagonal dais + 4 rune obelisks + bronze astrolabe cradle + crystal prism)
     this.altarGroup = new THREE.Group();
-    const aBase = new THREE.Mesh(new THREE.CylinderGeometry(0.96, 1.14, 0.28, 8), darkStoneMat);
-    aBase.position.y = 0.14;
-    aBase.castShadow = true;
-    aBase.receiveShadow = true;
-    const aTop = new THREE.Mesh(new THREE.CylinderGeometry(0.64, 0.78, 0.32, 8), stoneMat);
-    aTop.position.y = 0.44;
-    aTop.castShadow = true;
-    const pylonGeo = new THREE.BoxGeometry(0.14, 0.56, 0.14);
-    for (let k = 0; k < 4; k++) {
-      const a = (k * Math.PI) / 2 + Math.PI / 4;
-      const py = new THREE.Mesh(pylonGeo, stoneMat);
-      py.position.set(Math.cos(a) * 0.84, 0.46, Math.sin(a) * 0.84);
-      py.castShadow = true;
-      this.altarGroup.add(py);
-    }
-    this.altarCrystal = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.42, 0),
-      new THREE.MeshStandardMaterial({
-        color: 0xbae6fd,
-        emissive: 0x0ea5e9,
-        emissiveIntensity: 2.1,
-        roughness: 0.12,
-        metalness: 0.22,
-      })
-    );
-    this.altarCrystal.scale.set(0.85, 1.38, 0.85);
-    this.altarCrystal.position.y = 1.36;
+    const altarGeos = buildAltarGeometries();
+    const vtxStoneMat = new THREE.MeshStandardMaterial({
+      color: 0x64748b,
+      vertexColors: true,
+      normalMap: textures.terrainNormalMap,
+      normalScale: new THREE.Vector2(0.42, 0.42),
+      roughness: 0.78,
+      metalness: 0.14,
+    });
+    const vtxDarkStoneMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      vertexColors: true,
+      normalMap: textures.terrainNormalMap,
+      normalScale: new THREE.Vector2(0.42, 0.42),
+      roughness: 0.82,
+      metalness: 0.18,
+    });
+    const vtxBronzeMat = new THREE.MeshStandardMaterial({
+      color: 0xd99b26,
+      vertexColors: true,
+      roughness: 0.34,
+      metalness: 0.78,
+    });
+    const altarOrbMat = new THREE.MeshStandardMaterial({
+      color: 0x7dd3fc,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 1.9,
+      roughness: 0.18,
+      metalness: 0.12,
+    });
+    const altarPrismMat = new THREE.MeshStandardMaterial({
+      color: 0xe0f2fe,
+      vertexColors: true,
+      emissive: 0x0ea5e9,
+      emissiveIntensity: 2.0,
+      roughness: 0.14,
+      metalness: 0.24,
+    });
+    const altarHaloMat = new THREE.MeshBasicMaterial({
+      map: textures.flareTex,
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.48,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const altarRingMat = new THREE.MeshBasicMaterial({
+      map: textures.magicCircleTex,
+      color: 0x38bdf8,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.86,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    const aStoneMesh = new THREE.Mesh(altarGeos.stoneGeo, vtxStoneMat);
+    aStoneMesh.castShadow = true;
+    aStoneMesh.receiveShadow = true;
+    const aDarkMesh = new THREE.Mesh(altarGeos.darkStoneGeo, vtxDarkStoneMat);
+    aDarkMesh.castShadow = true;
+    aDarkMesh.receiveShadow = true;
+    const aMetalMesh = new THREE.Mesh(altarGeos.metalGeo, vtxBronzeMat);
+    aMetalMesh.castShadow = true;
+    this.altarRuneOrbs = new THREE.Mesh(altarGeos.runeOrbGeo, altarOrbMat);
+    this.altarCrystal = new THREE.Mesh(altarGeos.crystalGeo, altarPrismMat);
+    this.altarCrystal.position.y = 1.48;
     this.altarCrystal.castShadow = true;
-    this.altarHalo = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.95, 1.95),
-      new THREE.MeshBasicMaterial({
-        map: textures.flareTex,
-        color: 0x7dd3fc,
-        transparent: true,
-        opacity: 0.44,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
-    this.altarHalo.position.y = 1.36;
+
+    const aHaloGeo = new THREE.PlaneGeometry(2.15, 2.15);
+    this.altarHalo = new THREE.Mesh(aHaloGeo, altarHaloMat);
+    this.altarHalo.position.y = 1.48;
     this.altarHalo.rotation.x = -0.34;
-    this.altarRing = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.65, 2.65),
-      new THREE.MeshBasicMaterial({
-        map: textures.magicCircleTex,
-        color: 0x38bdf8,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.85,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
+    const aRingGeo = new THREE.PlaneGeometry(3.25, 3.25);
+    this.altarRing = new THREE.Mesh(aRingGeo, altarRingMat);
     this.altarRing.rotation.x = -Math.PI / 2;
     this.altarRing.position.y = 0.042;
-    this.altarGroup.add(aBase, aTop, this.altarCrystal, this.altarHalo, this.altarRing);
-    this.propGroup.add(this.altarGroup);
 
-    // 5. World Portal (stepped dais + twin rune pillars + arched keystone + runic portal ring + vortex)
+    this.altarGroup.add(
+      aStoneMesh,
+      aDarkMesh,
+      aMetalMesh,
+      this.altarRuneOrbs,
+      this.altarCrystal,
+      this.altarHalo,
+      this.altarRing
+    );
+    this.propGroup.add(this.altarGroup);
+    this.landmarkGeosToDispose.push(
+      altarGeos.stoneGeo,
+      altarGeos.darkStoneGeo,
+      altarGeos.metalGeo,
+      altarGeos.crystalGeo,
+      altarGeos.runeOrbGeo,
+      aHaloGeo,
+      aRingGeo
+    );
+    this.landmarkMatsToDispose.push(
+      vtxStoneMat,
+      vtxDarkStoneMat,
+      vtxBronzeMat,
+      altarOrbMat,
+      altarPrismMat,
+      altarHaloMat,
+      altarRingMat
+    );
+
+    // 5. Monumental Grand World Portal Archway + Parallax Other-World Window
     this.portalGroup = new THREE.Group();
-    const pBase = new THREE.Mesh(new THREE.CylinderGeometry(0.96, 1.12, 0.18, 16), darkStoneMat);
-    pBase.position.y = 0.09;
-    pBase.receiveShadow = true;
-    const pPillarGeo = new THREE.BoxGeometry(0.26, 1.52, 0.28);
-    const pPillarL = new THREE.Mesh(pPillarGeo, stoneMat);
-    pPillarL.position.set(-0.88, 0.86, 0);
-    pPillarL.castShadow = true;
-    const pPillarR = new THREE.Mesh(pPillarGeo, stoneMat);
-    pPillarR.position.set(0.88, 0.86, 0);
-    pPillarR.castShadow = true;
-    const pCapL = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.14, 0.34), darkStoneMat);
-    pCapL.position.set(-0.88, 1.65, 0);
-    const pCapR = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.14, 0.34), darkStoneMat);
-    pCapR.position.set(0.88, 1.65, 0);
-    this.portalRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.76, 0.095, 10, 32),
-      new THREE.MeshStandardMaterial({
-        color: 0x7dd3fc,
-        emissive: 0x0ea5e9,
-        emissiveIntensity: 1.85,
-        roughness: 0.2,
-      })
+    const portalGeos = buildPortalArchGeometries();
+    const pRuneAccentMat = new THREE.MeshStandardMaterial({
+      color: 0x7dd3fc,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 2.15,
+      roughness: 0.2,
+      metalness: 0.15,
+    });
+    const pStoneMesh = new THREE.Mesh(portalGeos.stoneGeo, vtxStoneMat);
+    pStoneMesh.castShadow = true;
+    pStoneMesh.receiveShadow = true;
+    const pDarkMesh = new THREE.Mesh(portalGeos.darkStoneGeo, vtxDarkStoneMat);
+    pDarkMesh.castShadow = true;
+    pDarkMesh.receiveShadow = true;
+    const pMetalMesh = new THREE.Mesh(portalGeos.metalGeo, vtxBronzeMat);
+    pMetalMesh.castShadow = true;
+    this.portalRuneAccentMesh = new THREE.Mesh(portalGeos.runeAccentGeo, pRuneAccentMat);
+
+    this.portalWindowMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: this.portalWindowUniforms.uTime,
+        uPreviewTex: this.portalWindowUniforms.uPreviewTex,
+        uTint: this.portalWindowUniforms.uTint,
+        uLocked: this.portalWindowUniforms.uLocked,
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vViewLocal;
+        void main() {
+          vUv = uv;
+          vec4 worldPos = modelMatrix * vec4(position, 1.0);
+          vec4 camLocal = vec4(cameraPosition - worldPos.xyz, 0.0);
+          // Transform view vector into portal group XY plane for clean parallax offset
+          vec3 right = normalize(vec3(modelMatrix[0][0], modelMatrix[0][1], modelMatrix[0][2]));
+          vec3 up = normalize(vec3(modelMatrix[1][0], modelMatrix[1][1], modelMatrix[1][2]));
+          vec3 fwd = normalize(vec3(modelMatrix[2][0], modelMatrix[2][1], modelMatrix[2][2]));
+          vec3 viewDir = normalize(cameraPosition - worldPos.xyz);
+          vViewLocal = vec3(dot(viewDir, right), dot(viewDir, up), dot(viewDir, fwd));
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform sampler2D uPreviewTex;
+        uniform vec3 uTint;
+        uniform float uLocked;
+        varying vec2 vUv;
+        varying vec3 vViewLocal;
+        void main() {
+          // Live 3D WebGLRenderTarget already captures genuine camera perspective parallax;
+          // apply subtle dimensional sheen & shimmering ripple along the portal plane membrane
+          float edgeDist = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+          float edgeBand = 1.0 - smoothstep(0.0, 0.16, edgeDist);
+          float ripple = sin(vUv.y * 20.0 - uTime * 2.5 + vUv.x * 7.0) * 0.0028 * (0.28 + edgeBand * 0.72);
+          vec2 sampleUv = clamp(vUv + vec2(ripple, cos(vUv.x * 16.0 + uTime * 2.0) * 0.002), vec2(0.008), vec2(0.992));
+
+          vec3 vista = texture2D(uPreviewTex, sampleUv).rgb;
+          float archShadow = smoothstep(0.0, 0.14, edgeDist);
+          vista *= mix(0.72, 1.04, archShadow);
+
+          // Chromatic dimensional rim glow around the stone archway frame
+          float rimPulse = 0.78 + 0.22 * sin(uTime * 3.1 + vUv.y * 9.0);
+          vec3 rimCol = uTint * (1.15 * rimPulse);
+          vec3 finalCol = mix(vista, rimCol, edgeBand * 0.44);
+          finalCol += uTint * (0.04 * sin(uTime * 2.0 + vUv.x * 6.28) + 0.04) * (1.0 - uLocked);
+
+          // Locked state: sealed slate arcane veil
+          float luma = dot(finalCol, vec3(0.2126, 0.7152, 0.0722));
+          vec3 lockedCol = mix(vec3(luma * 0.45), vec3(0.16, 0.2, 0.3), 0.55);
+          finalCol = mix(finalCol, lockedCol, clamp(uLocked, 0.0, 1.0));
+
+          float alpha = mix(0.98, 0.78, clamp(uLocked, 0.0, 1.0));
+          gl_FragColor = vec4(finalCol, alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: true,
+    });
+
+    this.portalFallbackMat = new THREE.MeshBasicMaterial({
+      map: textures.magicCircleTex,
+      color: 0xbae6fd,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    this.portalApertureMesh = new THREE.Mesh(portalGeos.apertureGeo, this.portalFallbackMat);
+    this.portalApertureMesh.renderOrder = 3;
+
+    const pVortexGeo = new THREE.CircleGeometry(1.18, 32);
+    const pVortexMat = new THREE.MeshBasicMaterial({
+      map: textures.magicCircleTex,
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.portalVortexDisc = new THREE.Mesh(pVortexGeo, pVortexMat);
+    this.portalVortexDisc.position.set(0, 1.65, 0.04);
+    this.portalVortexDisc.renderOrder = 4;
+
+    const pFloorRingGeo = new THREE.PlaneGeometry(4.4, 2.8);
+    const pFloorRingMat = new THREE.MeshBasicMaterial({
+      map: textures.magicCircleTex,
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.58,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.portalFloorRing = new THREE.Mesh(pFloorRingGeo, pFloorRingMat);
+    this.portalFloorRing.rotation.x = -Math.PI / 2;
+    this.portalFloorRing.position.y = 0.036;
+
+    const pHaloGeo = new THREE.PlaneGeometry(4.6, 4.6);
+    const pHaloMat = new THREE.MeshBasicMaterial({
+      map: textures.flareTex,
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.34,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.portalHalo = new THREE.Mesh(pHaloGeo, pHaloMat);
+    this.portalHalo.position.set(0, 1.85, -0.18);
+    this.portalHalo.rotation.x = -0.22;
+
+    this.portalGroup.add(
+      pStoneMesh,
+      pDarkMesh,
+      pMetalMesh,
+      this.portalRuneAccentMesh,
+      this.portalApertureMesh,
+      this.portalVortexDisc,
+      this.portalFloorRing,
+      this.portalHalo
     );
-    this.portalRing.position.y = 1.12;
-    this.portalRing.rotation.x = -0.26;
-    this.portalRing.castShadow = true;
-    this.portalInner = new THREE.Mesh(
-      new THREE.CircleGeometry(0.68, 32),
-      new THREE.MeshBasicMaterial({
-        map: textures.magicCircleTex,
-        color: 0xbae6fd,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.9,
-      })
-    );
-    this.portalInner.position.y = 1.12;
-    this.portalInner.rotation.x = -0.26;
-    this.portalHalo = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.3, 2.3),
-      new THREE.MeshBasicMaterial({
-        map: textures.flareTex,
-        color: 0x38bdf8,
-        transparent: true,
-        opacity: 0.36,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
-    this.portalHalo.position.y = 1.12;
-    this.portalHalo.rotation.x = -0.26;
-    this.portalGroup.add(pBase, pPillarL, pPillarR, pCapL, pCapR, this.portalRing, this.portalInner, this.portalHalo);
     this.propGroup.add(this.portalGroup);
+    this.landmarkGeosToDispose.push(
+      portalGeos.stoneGeo,
+      portalGeos.darkStoneGeo,
+      portalGeos.metalGeo,
+      portalGeos.runeAccentGeo,
+      portalGeos.apertureGeo,
+      pVortexGeo,
+      pFloorRingGeo,
+      pHaloGeo
+    );
+    this.landmarkMatsToDispose.push(
+      pRuneAccentMat,
+      this.portalWindowMat,
+      this.portalFallbackMat,
+      pVortexMat,
+      pFloorRingMat,
+      pHaloMat
+    );
 
     // 6. Dungeon Stone Archway Gate (carved rune arch + keystone + glowing arcane curtain)
     this.gateGroup = new THREE.Group();
@@ -631,24 +1368,65 @@ export class ThreeWorld {
     this.gateGroup.add(gColL, gColR, gLintel, gKeystone, this.gateVortex);
     this.propGroup.add(this.gateGroup);
 
-    // 7. Social Board
+    // 7. Guild Social / Party Board (stone footings + heavy timber + pitched gable roof + lanterns + painted notices)
     this.boardGroup = new THREE.Group();
-    const bPostL = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.12, 0.1), woodMat);
-    bPostL.position.set(-0.5, 0.56, 0);
-    bPostL.castShadow = true;
-    const bPostR = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.12, 0.1), woodMat);
-    bPostR.position.set(0.5, 0.56, 0);
-    bPostR.castShadow = true;
-    const bRoof = new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.12, 0.24), darkStoneMat);
-    bRoof.position.set(0, 1.2, 0);
+    const boardGeos = buildSocialBoardGeometries();
+    const vtxTimberMat = new THREE.MeshStandardMaterial({
+      color: 0x854d27,
+      vertexColors: true,
+      roughness: 0.78,
+      metalness: 0.06,
+    });
+    const vtxRoofMat = new THREE.MeshStandardMaterial({
+      color: 0x3b4d6b,
+      vertexColors: true,
+      roughness: 0.72,
+      metalness: 0.12,
+    });
+    this.boardLanternMat = new THREE.MeshStandardMaterial({
+      color: 0xfef08a,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 1.95,
+      roughness: 0.25,
+    });
+    this.boardPanelTex = createSocialBoardTexture();
+    const boardPanelMat = new THREE.MeshStandardMaterial({
+      map: this.boardPanelTex,
+      color: 0xffffff,
+      roughness: 0.82,
+      metalness: 0.02,
+    });
+
+    const bStone = new THREE.Mesh(boardGeos.stoneGeo, vtxStoneMat);
+    bStone.castShadow = true;
+    bStone.receiveShadow = true;
+    const bTimber = new THREE.Mesh(boardGeos.timberGeo, vtxTimberMat);
+    bTimber.castShadow = true;
+    const bRoof = new THREE.Mesh(boardGeos.roofGeo, vtxRoofMat);
     bRoof.castShadow = true;
-    const bPanel = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.72, 0.1), new THREE.MeshStandardMaterial({ color: 0xb45309, roughness: 0.8 }));
-    bPanel.position.set(0, 0.82, 0);
-    bPanel.castShadow = true;
-    const bPaper = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.44), new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.9 }));
-    bPaper.position.set(-0.22, 0.83, 0.06);
-    this.boardGroup.add(bPostL, bPostR, bRoof, bPanel, bPaper);
+    const bMetal = new THREE.Mesh(boardGeos.metalGeo, vtxBronzeMat);
+    bMetal.castShadow = true;
+    const bLantern = new THREE.Mesh(boardGeos.lanternGlassGeo, this.boardLanternMat);
+    const bPanel = new THREE.Mesh(boardGeos.panelGeo, boardPanelMat);
+    bPanel.castShadow = false;
+    bPanel.receiveShadow = true;
+
+    this.boardGroup.add(bStone, bTimber, bRoof, bMetal, bLantern, bPanel);
     this.propGroup.add(this.boardGroup);
+    this.landmarkGeosToDispose.push(
+      boardGeos.stoneGeo,
+      boardGeos.timberGeo,
+      boardGeos.roofGeo,
+      boardGeos.metalGeo,
+      boardGeos.panelGeo,
+      boardGeos.lanternGlassGeo
+    );
+    this.landmarkMatsToDispose.push(
+      vtxTimberMat,
+      vtxRoofMat,
+      this.boardLanternMat,
+      boardPanelMat
+    );
 
     // 8. Safe-zone boundary ring
     this.safeRing = new THREE.Mesh(
@@ -712,23 +1490,38 @@ export class ThreeWorld {
     }
   }
 
-  private syncDecosIfWorldChanged(world: WorldData): void {
+  private syncDecosIfWorldChanged(
+    world: WorldData,
+    useMipmapsOnTerrain: boolean
+  ): void {
     const key = `${world.worldId}:${world.width}x${world.height}:${world.seed}:${world.dungeonFloor ?? 0}:${world.decos.length}`;
     if (this.decoWorldKey === key) return;
     this.decoWorldKey = key;
 
-    // Recycle cached chunks into pool across world switches (avoids canvas/material shader churn)
+    // Recycle old-world chunks into pool, then immediately promote any pre-baked portal chunks for instant arrival!
     this.recycleAllChunksToPool();
+    const worldKey = buildWorldDataCacheKey(world);
+    const handoff = this.portalWindow.extractPrebakedChunksForHandoff(worldKey);
+    this.lastPortalHandoffCount = handoff.length;
+    for (let i = 0; i < handoff.length; i++) {
+      const promoted = this.promotePrebakedChunk(handoff[i], worldKey, useMipmapsOnTerrain);
+      this.chunks.set(promoted.key, promoted);
+    }
 
     const isW2 = world.worldId === 'world2';
     const isCity = world.worldId === 'grand_city';
     const isDungeon = world.worldId === 'dungeon';
 
-    this.treeTrunkMat.color.setHex(isW2 ? 0x321c27 : isDungeon ? 0x262938 : 0x4b331d);
-    this.treeLeafMat.color.setHex(isW2 ? 0x881d38 : isCity ? 0x1e6b6b : isDungeon ? 0x2e3b5c : 0x256f3a);
-    this.treeLeafTopMat.color.setHex(isW2 ? 0xc23836 : isCity ? 0x359e8d : isDungeon ? 0x465b8a : 0x3da854);
-    this.rockMat.color.setHex(isW2 ? 0x45353a : isCity ? 0x7a8899 : isDungeon ? 0x384152 : 0x627082);
+    this.treeWoodMat.color.setHex(isW2 ? 0x3b222c : isCity ? 0x594230 : isDungeon ? 0x2c3042 : 0x5c3a22);
+    this.treeCanopyMat.color.setHex(isW2 ? 0xb8353b : isCity ? 0x2f917a : isDungeon ? 0x435785 : 0x3da84f);
+    this.rockMat.color.setHex(isW2 ? 0x4b3c42 : isCity ? 0x8291a3 : isDungeon ? 0x444e63 : 0x6c7a89);
+    this.rockUniforms.uMossColor.value.setHex(isW2 ? 0x9a4d2c : isCity ? 0x56a36b : isDungeon ? 0x6d5fa8 : 0x4f9a45);
+    this.rockUniforms.uMossStrength.value = isW2 ? 0.42 : isDungeon ? 0.48 : 0.62;
     this.waterMat.color.setHex(getWorldWaterTint(world.worldId));
+    this.waterUniforms.uShallowColor.value.setHex(
+      isW2 ? 0xf59e0b : isCity ? 0x26b6e0 : isDungeon ? 0x6366f1 : 0x20b2c9
+    );
+    this.waterUniforms.uFoamColor.value.setHex(isW2 ? 0xfef08a : isDungeon ? 0xc4b5fd : 0xdff8ff);
 
     this.treeEntries.length = 0;
     this.visibleTreeIndices.length = 0;
@@ -738,8 +1531,9 @@ export class ThreeWorld {
     this.lastRockCullZ = Number.NaN;
     this.lastTreeCullX = Number.NaN;
     this.lastTreeCullZ = Number.NaN;
-    this.lastTreeSwayAt = -999;
     this.lastTerrainWetness = -1;
+    this.lastFoliageCullX = Number.NaN;
+    this.lastFoliageCullZ = Number.NaN;
 
     for (let i = 0; i < world.decos.length; i++) {
       const dc = world.decos[i];
@@ -747,11 +1541,12 @@ export class ThreeWorld {
       const wz = dc.y / PX_PER_UNIT;
       const tint = 0.88 + ((dc.v * 7.31) % 1) * 0.24;
       if (dc.kind === 'tree') {
-        const sc = 0.85 + dc.v * 0.45;
-        this.treeEntries.push({ x: wx, z: wz, sc, ph: dc.ph, rot: dc.v * TAU, tint });
+        const scXZ = 0.84 + dc.v * 0.36;
+        const scY = 0.82 + ((dc.v * 5.17) % 1) * 0.44;
+        this.treeEntries.push({ x: wx, z: wz, scXZ, scY, rot: dc.v * TAU, tint });
       } else {
-        const sc = 0.78 + dc.v * 0.56;
-        this.rockEntries.push({ x: wx, z: wz, sc, rot: dc.v * TAU, squash: 0.85 + dc.v * 0.35, tint });
+        const sc = 0.8 + dc.v * 0.54;
+        this.rockEntries.push({ x: wx, z: wz, sc, rot: dc.v * TAU, squash: 0.82 + dc.v * 0.36, tint });
       }
     }
     this.treeGrid = buildSpatialGrid(this.treeEntries, CHUNK_TILES);
@@ -785,100 +1580,183 @@ export class ThreeWorld {
       this.dummyObj.rotation.set(0, r.rot, 0);
       this.dummyObj.scale.set(r.sc, r.sc * r.squash, r.sc);
       this.dummyObj.updateMatrix();
-      this.rockPrimary.setMatrixAt(k, this.dummyObj.matrix);
-      this.rockSecondary.setMatrixAt(k, this.dummyObj.matrix);
-      this.colorScratch.setRGB(r.tint, r.tint, r.tint * 1.03);
-      this.rockPrimary.setColorAt(k, this.colorScratch);
-      this.rockSecondary.setColorAt(k, this.colorScratch);
+      this.rockClusterMesh.setMatrixAt(k, this.dummyObj.matrix);
+      this.colorScratch.setRGB(r.tint * 0.98, r.tint * 0.99, r.tint * 1.03);
+      this.rockClusterMesh.setColorAt(k, this.colorScratch);
     }
-    this.rockPrimary.count = rockCount;
-    this.rockSecondary.count = rockCount;
-    this.rockPrimary.instanceMatrix.needsUpdate = true;
-    this.rockSecondary.instanceMatrix.needsUpdate = true;
-    if (this.rockPrimary.instanceColor) this.rockPrimary.instanceColor.needsUpdate = true;
-    if (this.rockSecondary.instanceColor) this.rockSecondary.instanceColor.needsUpdate = true;
+    this.rockClusterMesh.count = rockCount;
+    this.rockClusterMesh.instanceMatrix.needsUpdate = true;
+    if (this.rockClusterMesh.instanceColor) this.rockClusterMesh.instanceColor.needsUpdate = true;
   }
 
   private updateVisibleTrees(
     gameTime: number,
     windX: number,
     centerX: number,
-    centerZ: number,
-    treeSwayHz: number
+    centerZ: number
   ): void {
-    const entries = this.treeEntries;
-    const needCull =
-      !Number.isFinite(this.lastTreeCullX) ||
-      Math.hypot(centerX - this.lastTreeCullX, centerZ - this.lastTreeCullZ) >= 1.6;
+    // Wind sway is 100% GPU-driven via uniforms: zero CPU matrix writes or buffer uploads during idle/walk!
+    this.treeUniforms.uTime.value = gameTime;
+    this.treeUniforms.uWindStrength.value = clamp(Math.abs(windX) / 140, 0.08, 1.0);
+    this.treeUniforms.uWindBias.value = clamp(-windX / 450, -0.18, 0.18);
 
-    if (needCull) {
-      this.lastTreeCullX = centerX;
-      this.lastTreeCullZ = centerZ;
-      selectNearestFromGrid(
-        entries,
-        this.treeGrid,
-        centerX,
-        centerZ,
-        PROP_CULL_RADIUS_SQ,
-        MAX_VISIBLE_TREES,
-        this.visibleTreeIndices,
-        this.nearestScratch
-      );
-      // Upload per-instance crown tints only when visible tree set changes
-      const vis = this.visibleTreeIndices;
-      for (let k = 0; k < vis.length; k++) {
-        const t = entries[vis[k]];
-        this.colorScratch.setRGB(t.tint * 0.94, t.tint * 1.01, t.tint * 0.92);
-        this.treeLowerCrowns.setColorAt(k, this.colorScratch);
-        this.colorScratch.setRGB(t.tint * 0.99, t.tint * 1.03, t.tint * 0.95);
-        this.treeMidCrowns.setColorAt(k, this.colorScratch);
-        this.colorScratch.setRGB(t.tint * 1.06, t.tint * 1.05, t.tint * 0.96);
-        this.treeUpperCrowns.setColorAt(k, this.colorScratch);
-      }
-      if (this.treeLowerCrowns.instanceColor) this.treeLowerCrowns.instanceColor.needsUpdate = true;
-      if (this.treeMidCrowns.instanceColor) this.treeMidCrowns.instanceColor.needsUpdate = true;
-      if (this.treeUpperCrowns.instanceColor) this.treeUpperCrowns.instanceColor.needsUpdate = true;
-    }
-
-    const minSwayInterval = 1 / Math.max(8, treeSwayHz);
-    if (!needCull && gameTime - this.lastTreeSwayAt < minSwayInterval && gameTime >= this.lastTreeSwayAt) {
+    if (
+      Number.isFinite(this.lastTreeCullX) &&
+      Math.hypot(centerX - this.lastTreeCullX, centerZ - this.lastTreeCullZ) < 1.6
+    ) {
       return;
     }
-    this.lastTreeSwayAt = gameTime;
+    this.lastTreeCullX = centerX;
+    this.lastTreeCullZ = centerZ;
 
-    const windStrength = clamp(Math.abs(windX) / 140, 0.08, 1.0);
-    const windBias = clamp(-windX / 450, -0.14, 0.14);
-    const vis = this.visibleTreeIndices;
+    const entries = this.treeEntries;
+    const vis = selectNearestFromGrid(
+      entries,
+      this.treeGrid,
+      centerX,
+      centerZ,
+      PROP_CULL_RADIUS_SQ,
+      MAX_VISIBLE_TREES,
+      this.visibleTreeIndices,
+      this.nearestScratch
+    );
     const count = vis.length;
 
     for (let k = 0; k < count; k++) {
       const t = entries[vis[k]];
-      const sway = Math.sin(gameTime * (1.2 + windStrength * 1.4) + t.ph) * (0.03 + windStrength * 0.045);
       this.dummyObj.position.set(t.x, 0, t.z);
-      if (needCull) {
-        this.dummyObj.rotation.set(0, t.rot, 0);
-        this.dummyObj.scale.set(t.sc, t.sc, t.sc);
-        this.dummyObj.updateMatrix();
-        this.treeTrunks.setMatrixAt(k, this.dummyObj.matrix);
-      }
-      this.dummyObj.rotation.set(sway * 0.4, t.rot, sway + windBias);
-      this.dummyObj.scale.set(t.sc, t.sc, t.sc);
+      this.dummyObj.rotation.set(0, t.rot, 0);
+      this.dummyObj.scale.set(t.scXZ, t.scY, t.scXZ);
       this.dummyObj.updateMatrix();
-      this.treeLowerCrowns.setMatrixAt(k, this.dummyObj.matrix);
-      this.treeMidCrowns.setMatrixAt(k, this.dummyObj.matrix);
-      this.treeUpperCrowns.setMatrixAt(k, this.dummyObj.matrix);
+      this.treeWoodMesh.setMatrixAt(k, this.dummyObj.matrix);
+      this.treeCanopyMesh.setMatrixAt(k, this.dummyObj.matrix);
+
+      this.colorScratch.setRGB(t.tint * 0.96, t.tint * 0.94, t.tint * 0.9);
+      this.treeWoodMesh.setColorAt(k, this.colorScratch);
+      // Stable world-space sunlit hue jitter per tree (never shifts when neighbors enter/leave cull list)
+      const seedNorm = ((t.rot * 0.7182818) % 1 + 1) % 1;
+      const hueShift = seedNorm * 0.16 - 0.08;
+      this.colorScratch.setRGB(t.tint * (0.98 + hueShift), t.tint * 1.02, t.tint * (0.94 - hueShift * 0.8));
+      this.treeCanopyMesh.setColorAt(k, this.colorScratch);
     }
-    this.treeTrunks.count = count;
-    this.treeLowerCrowns.count = count;
-    this.treeMidCrowns.count = count;
-    this.treeUpperCrowns.count = count;
-    if (needCull) this.treeTrunks.instanceMatrix.needsUpdate = true;
-    this.treeLowerCrowns.instanceMatrix.needsUpdate = true;
-    this.treeMidCrowns.instanceMatrix.needsUpdate = true;
-    this.treeUpperCrowns.instanceMatrix.needsUpdate = true;
+    this.treeWoodMesh.count = count;
+    this.treeCanopyMesh.count = count;
+    this.treeWoodMesh.instanceMatrix.needsUpdate = true;
+    this.treeCanopyMesh.instanceMatrix.needsUpdate = true;
+    if (this.treeWoodMesh.instanceColor) this.treeWoodMesh.instanceColor.needsUpdate = true;
+    if (this.treeCanopyMesh.instanceColor) this.treeCanopyMesh.instanceColor.needsUpdate = true;
+  }
+
+  public getFoliageStats(): {
+    grassCount: number;
+    flowerCount: number;
+    grassCapacity: number;
+    flowerCapacity: number;
+  } {
+    return {
+      grassCount: this.grassTuftMesh.count,
+      flowerCount: this.flowerPetalMesh.count,
+      grassCapacity: GRASS_MAX_VISIBLE_TUFTS,
+      flowerCapacity: FLOWER_MAX_VISIBLE_CLUSTERS,
+    };
+  }
+
+  private updateVisibleFoliage(
+    world: WorldData,
+    gameTime: number,
+    windX: number,
+    wetness: number,
+    centerX: number,
+    centerZ: number,
+    maxGrass: number,
+    maxFlowers: number,
+    radiusX: number,
+    radiusZ: number,
+    denseBoost: boolean
+  ): void {
+    // Update lightweight GPU wind uniforms every frame (zero CPU matrix loop during idle/walk)
+    this.foliageUniforms.uTime.value = gameTime;
+    this.foliageUniforms.uWindStrength.value = clamp(Math.abs(windX) / 140, 0.08, 1.0);
+    this.foliageUniforms.uWindBias.value = clamp(-windX / 420, -0.35, 0.35);
+
+    const gRough = clamp(0.78 - wetness * 0.28, 0.48, 0.82);
+    const pRough = clamp(0.62 - wetness * 0.22, 0.38, 0.66);
+    this.grassMat.roughness = gRough;
+    this.flowerStemMat.roughness = gRough;
+    this.flowerPetalMat.roughness = pRough;
+
+    const clampedGrass = clamp(Math.round(maxGrass), 0, GRASS_MAX_VISIBLE_TUFTS);
+    const clampedFlowers = clamp(Math.round(maxFlowers), 0, FLOWER_MAX_VISIBLE_CLUSTERS);
+    const budgetKey = `${world.worldId}|${clampedGrass}|${clampedFlowers}|${radiusX}|${radiusZ}|${denseBoost ? 1 : 0}`;
+
+    if (
+      budgetKey === this.lastFoliageBudgetKey &&
+      Number.isFinite(this.lastFoliageCullX) &&
+      Math.hypot(centerX - this.lastFoliageCullX, centerZ - this.lastFoliageCullZ) < 1.8
+    ) {
+      return;
+    }
+    this.lastFoliageBudgetKey = budgetKey;
+    this.lastFoliageCullX = centerX;
+    this.lastFoliageCullZ = centerZ;
+
+    const { grassCount, flowerCount } = collectVisibleFoliage({
+      world,
+      centerX,
+      centerZ,
+      outGrass: this.grassScatterScratch,
+      outFlowers: this.flowerScatterScratch,
+      maxGrass: clampedGrass,
+      maxFlowers: clampedFlowers,
+      radiusX,
+      radiusZ,
+      denseBoost,
+    });
+
+    for (let i = 0; i < grassCount; i++) {
+      const g = this.grassScatterScratch[i];
+      this.dummyObj.position.set(g.x, 0, g.z);
+      this.dummyObj.rotation.set(0, g.rotY, 0);
+      this.dummyObj.scale.set(g.scaleXZ, g.scaleY, g.scaleXZ);
+      this.dummyObj.updateMatrix();
+      this.grassTuftMesh.setMatrixAt(i, this.dummyObj.matrix);
+      this.colorScratch.setRGB(g.r, g.g, g.b, THREE.SRGBColorSpace);
+      this.grassTuftMesh.setColorAt(i, this.colorScratch);
+    }
+    this.grassTuftMesh.count = grassCount;
+    this.grassTuftMesh.instanceMatrix.needsUpdate = true;
+    if (this.grassTuftMesh.instanceColor) this.grassTuftMesh.instanceColor.needsUpdate = true;
+
+    for (let i = 0; i < flowerCount; i++) {
+      const f = this.flowerScatterScratch[i];
+      this.dummyObj.position.set(f.x, 0, f.z);
+      this.dummyObj.rotation.set(0, f.rotY, 0);
+      this.dummyObj.scale.setScalar(f.scale);
+      this.dummyObj.updateMatrix();
+      this.flowerStemMesh.setMatrixAt(i, this.dummyObj.matrix);
+      this.flowerPetalMesh.setMatrixAt(i, this.dummyObj.matrix);
+      this.flowerCenterMesh.setMatrixAt(i, this.dummyObj.matrix);
+
+      this.colorScratch.setRGB(f.stemR, f.stemG, f.stemB, THREE.SRGBColorSpace);
+      this.flowerStemMesh.setColorAt(i, this.colorScratch);
+      this.colorScratch.setRGB(f.petalR, f.petalG, f.petalB, THREE.SRGBColorSpace);
+      this.flowerPetalMesh.setColorAt(i, this.colorScratch);
+      this.colorScratch.setRGB(f.centerR, f.centerG, f.centerB, THREE.SRGBColorSpace);
+      this.flowerCenterMesh.setColorAt(i, this.colorScratch);
+    }
+    this.flowerStemMesh.count = flowerCount;
+    this.flowerPetalMesh.count = flowerCount;
+    this.flowerCenterMesh.count = flowerCount;
+    this.flowerStemMesh.instanceMatrix.needsUpdate = true;
+    this.flowerPetalMesh.instanceMatrix.needsUpdate = true;
+    this.flowerCenterMesh.instanceMatrix.needsUpdate = true;
+    if (this.flowerStemMesh.instanceColor) this.flowerStemMesh.instanceColor.needsUpdate = true;
+    if (this.flowerPetalMesh.instanceColor) this.flowerPetalMesh.instanceColor.needsUpdate = true;
+    if (this.flowerCenterMesh.instanceColor) this.flowerCenterMesh.instanceColor.needsUpdate = true;
   }
 
   public update(params: {
+    renderer: THREE.WebGLRenderer;
     world: WorldData;
     atlas: TileSpriteAtlas;
     centerX: number;
@@ -887,6 +1765,8 @@ export class ThreeWorld {
     fogRevision: number;
     gameTime: number;
     dt: number;
+    cycleProgress: number;
+    weatherSeedOffset: number;
     weather: EffectiveWeatherVisuals;
     sunDir: THREE.Vector3;
     sunColorRgb: [number, number, number];
@@ -895,14 +1775,28 @@ export class ThreeWorld {
     warnings: WarningEntity[];
     bossRespawns?: Record<string, number>;
     dungeonCleared: boolean;
+    preset: GraphicsPresetId;
+    isSoftwareGl: boolean;
     chunkTilePx?: 32 | 48;
     chunkViewRadius?: 1 | 2;
     maxCachedChunks?: number;
     maxChunksBakedPerFrame?: number;
     useMipmapsOnTerrain?: boolean;
     treeSwayHz?: number;
+    maxGrassTufts?: number;
+    maxFlowerClusters?: number;
+    foliageRadiusX?: number;
+    foliageRadiusZ?: number;
+    denseFoliageBoost?: boolean;
+    rayTracingStrength?: number;
+    portalWindowEnabled?: boolean;
+    portalTargetWorld?: WorldData | null;
+    portalTargetFogBitmap?: Uint8Array | null;
+    portalTargetFogRevision?: number;
+    forcedTargetWeather?: WeatherKind | null;
   }): void {
     const {
+      renderer,
       world,
       atlas,
       centerX,
@@ -911,6 +1805,8 @@ export class ThreeWorld {
       fogRevision,
       gameTime,
       dt,
+      cycleProgress,
+      weatherSeedOffset,
       weather,
       sunDir,
       sunColorRgb,
@@ -919,42 +1815,69 @@ export class ThreeWorld {
       warnings,
       bossRespawns,
       dungeonCleared,
+      preset,
+      isSoftwareGl,
       chunkTilePx = 32,
       chunkViewRadius = 1,
       maxCachedChunks = MAX_CHUNKS,
       maxChunksBakedPerFrame = 2,
       useMipmapsOnTerrain = false,
-      treeSwayHz = 24,
+      maxGrassTufts = 680,
+      maxFlowerClusters = 190,
+      foliageRadiusX = 16,
+      foliageRadiusZ = 14,
+      denseFoliageBoost = false,
+      rayTracingStrength = 0,
+      portalWindowEnabled = false,
+      portalTargetWorld = null,
+      portalTargetFogBitmap = null,
+      portalTargetFogRevision = 0,
+      forcedTargetWeather = null,
     } = params;
 
     this.frameCounter++;
-    this.syncDecosIfWorldChanged(world);
+    this.syncDecosIfWorldChanged(world, useMipmapsOnTerrain);
 
     // Scroll water normal waves smoothly via dt + drive solar specular glint & wet surface sheen
+    const rt = clamp(rayTracingStrength, 0, 1);
     this.waterMat.normalMap!.offset.x = (this.waterMat.normalMap!.offset.x + dt * 0.045) % 1;
     this.waterMat.normalMap!.offset.y = (this.waterMat.normalMap!.offset.y + dt * 0.032) % 1;
-    this.waterMat.roughness = clamp(0.11 - weather.wetness * 0.04, 0.06, 0.16);
-    this.waterMat.envMapIntensity = clamp(1.35 + weather.wetness * 0.35, 1.2, 1.85);
+    this.waterMat.roughness = clamp(0.16 - weather.wetness * 0.05 - rt * 0.05, 0.05, 0.2);
+    this.waterMat.envMapIntensity = clamp(1.25 + weather.wetness * 0.35 + rt * 0.65, 1.15, 2.25);
     this.waterUniforms.uTime.value = gameTime;
     this.waterUniforms.uSunDir.value.copy(sunDir);
     this.waterUniforms.uSunColor.value.setRGB(sunColorRgb[0] / 255, sunColorRgb[1] / 255, sunColorRgb[2] / 255);
-    this.waterUniforms.uSpecularStrength.value = waterSpecularStrength;
+    this.waterUniforms.uSpecularStrength.value = waterSpecularStrength * (1 + rt * 0.28);
     this.waterUniforms.uWetness.value = weather.wetness;
+    this.waterUniforms.uRtStrength.value = rt;
 
-    // Wet sheen response on stone rocks and ground surfaces during rain/fog (dirty-checked!)
-    this.rockMat.roughness = clamp(0.88 - weather.wetness * 0.44, 0.42, 0.9);
-    this.rockMat.envMapIntensity = clamp(0.3 + weather.wetness * 0.52, 0.25, 0.92);
+    // Wet sheen response on stone rocks and ground surfaces during rain/fog or ray tracing reflections
+    this.rockMat.roughness = clamp(0.84 - weather.wetness * 0.42 - rt * 0.14, 0.3, 0.88);
+    this.rockMat.envMapIntensity = clamp(0.32 + weather.wetness * 0.5 + rt * 0.46, 0.25, 1.35);
 
-    const terrainRoughness = clamp(0.92 - weather.wetness * 0.46, 0.44, 0.94);
-    const terrainEnvIntensity = clamp(0.24 + weather.wetness * 0.36, 0.2, 0.64);
+    const terrainRoughness = clamp(0.92 - weather.wetness * 0.46 - rt * 0.12, 0.38, 0.94);
+    const terrainEnvIntensity = clamp(0.24 + weather.wetness * 0.36 + rt * 0.36, 0.2, 0.96);
     const wetnessDirty = Math.abs(weather.wetness - this.lastTerrainWetness) > 0.02;
     if (wetnessDirty) {
       this.lastTerrainWetness = weather.wetness;
     }
 
-    // Update visible trees & rocks around camera center
+    // Update visible trees, rocks, and 3D wild grass/flowers around camera center
     this.updateVisibleRocks(centerX, centerZ);
-    this.updateVisibleTrees(gameTime, weather.windX, centerX, centerZ, treeSwayHz);
+    this.updateVisibleTrees(gameTime, weather.windX, centerX, centerZ);
+    this.updateVisibleFoliage(
+      world,
+      gameTime,
+      weather.windX,
+      weather.wetness,
+      centerX,
+      centerZ,
+      maxGrassTufts,
+      maxFlowerClusters,
+      foliageRadiusX,
+      foliageRadiusZ,
+      denseFoliageBoost
+    );
 
     // Stream 16x16 terrain & water chunks around camera center (budgeted per frame to avoid hitches)
     const maxChunkX = Math.max(0, Math.ceil(world.width / CHUNK_TILES) - 1);
@@ -1012,13 +1935,13 @@ export class ThreeWorld {
       item.entry.fogSig = item.sig;
     }
 
-    // Bake nearest missing chunks first; on empty cache (map load/switch) bake only center + closest seam neighbor (2 max)
-    // instead of stalling on all 9 chunks synchronously, then stream the surrounding ring smoothly.
+    // Bake nearest missing chunks first; on empty cache (map load/switch) bake up to 4 center chunks
+    // right away behind the transition veil so arrivals look solid with no missing corners.
     if (missingCoords.length > 0) {
       if (missingCoords.length > 1) missingCoords.sort((a, b) => a.dist2 - b.dist2);
       const bakeLimit =
         this.chunks.size === 0
-          ? Math.min(missingCoords.length, 2)
+          ? Math.min(missingCoords.length, 4)
           : Math.max(1, maxChunksBakedPerFrame);
       const toBake = Math.min(missingCoords.length, bakeLimit);
       for (let i = 0; i < toBake; i++) {
@@ -1057,21 +1980,82 @@ export class ThreeWorld {
       }
     }
 
-    // Update composite 3D landmarks (distance-culled to visible viewport radius)
-    this.updateLandmarks(world, gameTime, dt, weather.windX, boss, warnings, bossRespawns, dungeonCleared, centerX, centerZ);
+    // Update composite 3D landmarks & live portal world projection
+    this.updateLandmarks(
+      renderer,
+      world,
+      atlas,
+      gameTime,
+      dt,
+      cycleProgress,
+      weatherSeedOffset,
+      weather.windX,
+      boss,
+      warnings,
+      bossRespawns,
+      dungeonCleared,
+      centerX,
+      centerZ,
+      preset,
+      isSoftwareGl,
+      chunkTilePx,
+      useMipmapsOnTerrain,
+      portalWindowEnabled,
+      portalTargetWorld,
+      portalTargetFogBitmap,
+      portalTargetFogRevision,
+      forcedTargetWeather
+    );
+  }
+
+  public getPortalPreviewStatus(): {
+    portalWindowEnabled: boolean;
+    portalPreviewWorld: WorldId | null;
+    portalRtAllocated: boolean;
+    portalRtActive: boolean;
+    portalPreloadedWorld: WorldId | null;
+    portalPrebakedChunks: number;
+    portalChunkHandoffCount: number;
+    portalTargetWeather: WeatherKind | null;
+    portalTargetSunStrength: number | null;
+  } {
+    return {
+      portalWindowEnabled: this.portalWindowEnabledLast,
+      portalPreviewWorld: this.portalPreviewWorldLast,
+      portalRtAllocated: this.lastPortalStatus.rtAllocated,
+      portalRtActive: this.lastPortalStatus.rtActive,
+      portalPreloadedWorld: this.lastPortalStatus.preloadedWorld,
+      portalPrebakedChunks: this.lastPortalStatus.prebakedChunks,
+      portalChunkHandoffCount: this.lastPortalHandoffCount,
+      portalTargetWeather: this.lastPortalStatus.targetWeather,
+      portalTargetSunStrength: this.lastPortalStatus.targetSunStrength,
+    };
   }
 
   private updateLandmarks(
+    renderer: THREE.WebGLRenderer,
     world: WorldData,
+    atlas: TileSpriteAtlas,
     gameTime: number,
     dt: number,
+    cycleProgress: number,
+    weatherSeedOffset: number,
     windX: number,
     boss: BossEntity | null,
     warnings: WarningEntity[],
     bossRespawns: Record<string, number> | undefined,
     dungeonCleared: boolean,
     centerX: number,
-    centerZ: number
+    centerZ: number,
+    preset: GraphicsPresetId,
+    isSoftwareGl: boolean,
+    chunkTilePx: 32 | 48,
+    useMipmapsOnTerrain: boolean,
+    portalWindowEnabled: boolean,
+    portalTargetWorld: WorldData | null,
+    portalTargetFogBitmap: Uint8Array | null,
+    portalTargetFogRevision: number,
+    forcedTargetWeather: WeatherKind | null
   ): void {
     const collectNearestProp = (items: readonly { x: number; y: number }[], limit: number): number[] => {
       this.propPosScratch.length = items.length;
@@ -1181,42 +2165,130 @@ export class ThreeWorld {
     if (world.altar.x > -500) {
       this.altarGroup.visible = true;
       this.altarGroup.position.set(world.altar.x / PX_PER_UNIT, 0, world.altar.y / PX_PER_UNIT);
-      this.altarCrystal.rotation.y = gameTime * 1.4;
-      const cy = 1.34 + Math.sin(gameTime * 1.8 + world.altar.ph) * 0.045;
+      this.altarCrystal.rotation.y = gameTime * 1.35;
+      const cy = 1.48 + Math.sin(gameTime * 1.9 + world.altar.ph) * 0.055;
       this.altarCrystal.position.y = cy;
       this.altarHalo.position.y = cy;
-      const pulse = 0.98 + Math.sin(gameTime * 2.0) * 0.025;
+      this.altarRuneOrbs.position.y = Math.sin(gameTime * 2.4 + world.altar.ph) * 0.032;
+      const pulse = 0.97 + Math.sin(gameTime * 2.1) * 0.03;
       this.altarRing.scale.set(pulse, pulse, 1);
       this.altarRing.rotation.z = gameTime * 0.48;
     } else {
       this.altarGroup.visible = false;
     }
 
-    // Portal
+    // Grand World Portal + Parallax Other-World Window
+    this.portalWindowEnabledLast = portalWindowEnabled;
     if (world.portal.x > -500) {
       this.portalGroup.visible = true;
       this.portalGroup.position.set(world.portal.x / PX_PER_UNIT, 0, world.portal.y / PX_PER_UNIT);
-      const isDungeonNext = world.portal.targetWorld === 'dungeon';
+      const targetWorld = world.portal.targetWorld;
+      const isDungeonNext = targetWorld === 'dungeon';
       const locked = isDungeonNext && !dungeonCleared;
       const pCol = locked
         ? 0x64748b
         : isDungeonNext
         ? 0x22d3ee
-        : world.portal.targetWorld === 'world2'
+        : targetWorld === 'world2'
         ? 0xfb7185
-        : world.portal.targetWorld === 'grand_city'
+        : targetWorld === 'grand_city'
         ? 0xfbbf24
         : 0x38bdf8;
-      (this.portalRing.material as THREE.MeshStandardMaterial).color.setHex(pCol);
-      (this.portalRing.material as THREE.MeshStandardMaterial).emissive.setHex(pCol);
-      (this.portalInner.material as THREE.MeshBasicMaterial).color.setHex(pCol);
-      (this.portalInner.material as THREE.MeshBasicMaterial).opacity = locked ? 0.35 : 0.8 + Math.sin(gameTime * 2.4) * 0.1;
-      (this.portalHalo.material as THREE.MeshBasicMaterial).color.setHex(pCol);
-      (this.portalHalo.material as THREE.MeshBasicMaterial).opacity = locked ? 0.12 : 0.36 + Math.sin(gameTime * 2.0) * 0.05;
-      this.portalRing.rotation.z = gameTime * (locked ? 0.3 : 0.95);
-      this.portalInner.rotation.z = -gameTime * (locked ? 0.4 : 1.2);
+
+      const runeMat = this.portalRuneAccentMesh.material as THREE.MeshStandardMaterial;
+      runeMat.color.setHex(pCol);
+      runeMat.emissive.setHex(pCol);
+      runeMat.emissiveIntensity = locked ? 0.55 : 1.95 + Math.sin(gameTime * 3.1) * 0.35;
+
+      const floorMat = this.portalFloorRing.material as THREE.MeshBasicMaterial;
+      floorMat.color.setHex(pCol);
+      floorMat.opacity = locked ? 0.18 : 0.54 + Math.sin(gameTime * 2.2) * 0.08;
+      this.portalFloorRing.rotation.z = gameTime * (locked ? 0.2 : 0.65);
+
+      const haloMat = this.portalHalo.material as THREE.MeshBasicMaterial;
+      haloMat.color.setHex(pCol);
+      haloMat.opacity = locked ? 0.1 : 0.32 + Math.sin(gameTime * 2.0) * 0.06;
+
+      if (portalWindowEnabled && portalTargetWorld) {
+        const portalX = world.portal.x / PX_PER_UNIT;
+        const portalZ = world.portal.y / PX_PER_UNIT;
+        this.lastPortalStatus = this.portalWindow.updateAndRender({
+          renderer,
+          portalWindowEnabled,
+          preset,
+          isSoftwareGl,
+          targetWorld: portalTargetWorld,
+          targetFogBitmap: portalTargetFogBitmap,
+          targetFogRevision: portalTargetFogRevision,
+          atlas,
+          cycleProgress,
+          gameTime,
+          dt,
+          weatherSeedOffset,
+          forcedTargetWeather,
+          portalX,
+          portalZ,
+          mainCamX: centerX,
+          mainCamZ: centerZ,
+          chunkTilePx,
+          useMipmapsOnTerrain,
+        });
+        if (this.lastPortalStatus.texture) {
+          this.portalWindowUniforms.uPreviewTex.value = this.lastPortalStatus.texture;
+          this.portalWindowUniforms.uTime.value = gameTime;
+          this.portalWindowUniforms.uTint.value.setHex(pCol);
+          this.portalWindowUniforms.uLocked.value = locked ? 1 : 0;
+          if (this.portalApertureMesh.material !== this.portalWindowMat) {
+            this.portalApertureMesh.material = this.portalWindowMat;
+          }
+          this.portalVortexDisc.visible = false;
+          this.portalPreviewWorldLast = targetWorld;
+        } else {
+          this.portalApertureMesh.material = this.portalFallbackMat;
+          this.portalVortexDisc.visible = true;
+          this.portalPreviewWorldLast = null;
+        }
+      } else {
+        if (this.lastPortalStatus.rtAllocated || this.lastPortalStatus.prebakedChunks > 0) {
+          this.portalWindow.releaseResources();
+        }
+        this.lastPortalStatus = {
+          texture: null,
+          rtAllocated: false,
+          rtActive: false,
+          preloadedWorld: null,
+          prebakedChunks: 0,
+          targetWeather: null,
+          targetSunStrength: null,
+        };
+        this.portalWindowUniforms.uPreviewTex.value = null;
+        this.portalPreviewWorldLast = null;
+        this.portalFallbackMat.color.setHex(pCol);
+        this.portalFallbackMat.opacity = locked ? 0.28 : 0.52 + Math.sin(gameTime * 2.4) * 0.08;
+        if (this.portalApertureMesh.material !== this.portalFallbackMat) {
+          this.portalApertureMesh.material = this.portalFallbackMat;
+        }
+        this.portalVortexDisc.visible = true;
+        const vortexMat = this.portalVortexDisc.material as THREE.MeshBasicMaterial;
+        vortexMat.color.setHex(pCol);
+        vortexMat.opacity = locked ? 0.32 : 0.85 + Math.sin(gameTime * 2.6) * 0.1;
+        this.portalVortexDisc.rotation.z = -gameTime * (locked ? 0.35 : 1.05);
+      }
     } else {
       this.portalGroup.visible = false;
+      this.portalPreviewWorldLast = null;
+      if (!portalWindowEnabled && (this.lastPortalStatus.rtAllocated || this.lastPortalStatus.prebakedChunks > 0)) {
+        this.portalWindow.releaseResources();
+        this.lastPortalStatus = {
+          texture: null,
+          rtAllocated: false,
+          rtActive: false,
+          preloadedWorld: null,
+          prebakedChunks: 0,
+          targetWeather: null,
+          targetSunStrength: null,
+        };
+      }
     }
 
     // Dungeon Gate
@@ -1228,10 +2300,11 @@ export class ThreeWorld {
       this.gateGroup.visible = false;
     }
 
-    // Social Board
+    // Guild Social / Party Board
     if (world.socialBoard && world.socialBoard.x > -500) {
       this.boardGroup.visible = true;
       this.boardGroup.position.set(world.socialBoard.x / PX_PER_UNIT, 0, world.socialBoard.y / PX_PER_UNIT);
+      this.boardLanternMat.emissiveIntensity = 1.78 + Math.sin(gameTime * 6.5 + world.socialBoard.ph) * 0.24;
     } else {
       this.boardGroup.visible = false;
     }
@@ -1357,12 +2430,13 @@ export class ThreeWorld {
   }
 
   private buildWaterChunkGeometry(world: WorldData, cx: number, cy: number): THREE.BufferGeometry | null {
-    const data = buildChunkWaterQuadData(world, cx, cy, CHUNK_TILES);
+    const data = buildChunkWaterSurfaceData(world, cx, cy, CHUNK_TILES);
     if (data.quadCount <= 0) return null;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
     geo.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
+    geo.setAttribute('aShore', new THREE.BufferAttribute(data.shore, 1));
     geo.setIndex(new THREE.BufferAttribute(data.indices, 1));
     geo.computeBoundingSphere();
     return geo;
@@ -1498,6 +2572,58 @@ export class ThreeWorld {
     this.chunks.clear();
   }
 
+  private promotePrebakedChunk(
+    transfer: PrebakedChunkTransfer,
+    worldKey: string,
+    useMipmapsOnTerrain: boolean
+  ): CachedChunk {
+    const { cx, cy, canvas, tex, waterGeo, fogRev, fogSig } = transfer;
+    const targetMinFilter = useMipmapsOnTerrain ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+    if (tex.generateMipmaps !== useMipmapsOnTerrain || tex.minFilter !== targetMinFilter) {
+      tex.generateMipmaps = useMipmapsOnTerrain;
+      tex.minFilter = targetMinFilter;
+      tex.anisotropy = useMipmapsOnTerrain ? 4 : 1;
+      tex.needsUpdate = true;
+    }
+
+    const mat = new THREE.MeshStandardMaterial({
+      map: tex,
+      normalMap: this.terrainNormalMap,
+      normalScale: this.terrainNormalScale,
+      roughnessMap: this.terrainRoughnessMap,
+      roughness: 0.9,
+      metalness: 0.02,
+      envMapIntensity: 0.24,
+    });
+    const terrainMesh = new THREE.Mesh(this.chunkGeo, mat);
+    terrainMesh.receiveShadow = true;
+    const posX = cx * CHUNK_TILES + CHUNK_TILES * 0.5;
+    const posZ = cy * CHUNK_TILES + CHUNK_TILES * 0.5;
+    terrainMesh.position.set(posX, 0, posZ);
+    this.chunkGroup.add(terrainMesh);
+
+    let waterMesh: THREE.Mesh | null = null;
+    if (waterGeo) {
+      waterMesh = new THREE.Mesh(waterGeo, this.waterMat);
+      waterMesh.receiveShadow = true;
+      waterMesh.position.set(posX, 0.015, posZ);
+      this.chunkGroup.add(waterMesh);
+    }
+
+    return {
+      cx,
+      cy,
+      key: `${worldKey}:${cx},${cy}`,
+      canvas,
+      tex,
+      terrainMesh,
+      waterMesh,
+      fogRev,
+      fogSig,
+      lastUsedFrame: this.frameCounter,
+    };
+  }
+
   private disposeChunkEntry(entry: CachedChunk): void {
     this.chunkGroup.remove(entry.terrainMesh);
     if (entry.waterMesh) {
@@ -1527,16 +2653,29 @@ export class ThreeWorld {
     this.torchHaloMat.dispose();
     this.torchSparkMesh.geometry.dispose();
     this.torchSparkMat.dispose();
-    this.treeTrunks.geometry.dispose();
-    this.treeLowerCrowns.geometry.dispose();
-    this.treeMidCrowns.geometry.dispose();
-    this.treeUpperCrowns.geometry.dispose();
-    this.rockPrimary.geometry.dispose();
-    this.rockSecondary.geometry.dispose();
-    this.treeTrunkMat.dispose();
-    this.treeLeafMat.dispose();
-    this.treeLeafTopMat.dispose();
+    this.treeWoodMesh.geometry.dispose();
+    this.treeCanopyMesh.geometry.dispose();
+    this.treeCanopyDepthMat.dispose();
+    this.rockClusterMesh.geometry.dispose();
+    this.treeWoodMat.dispose();
+    this.treeCanopyMat.dispose();
     this.rockMat.dispose();
+    this.grassTuftMesh.geometry.dispose();
+    this.flowerStemMesh.geometry.dispose();
+    this.flowerPetalMesh.geometry.dispose();
+    this.flowerCenterMesh.geometry.dispose();
+    this.grassMat.dispose();
+    this.flowerStemMat.dispose();
+    this.flowerPetalMat.dispose();
+    this.flowerCenterMat.dispose();
+    this.portalWindow.dispose();
+    this.portalWindowUniforms.uPreviewTex.value = null;
+    this.boardPanelTex?.dispose();
+    this.boardPanelTex = null;
+    for (const geo of this.landmarkGeosToDispose) geo.dispose();
+    this.landmarkGeosToDispose.length = 0;
+    for (const mat of this.landmarkMatsToDispose) mat.dispose();
+    this.landmarkMatsToDispose.length = 0;
     if (this.arenaRingPool[0]) {
       this.arenaRingPool[0].geometry.dispose();
       for (const m of this.arenaRingPool) (m.material as THREE.Material).dispose();

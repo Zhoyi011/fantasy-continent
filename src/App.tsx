@@ -152,6 +152,8 @@ const INITIAL_HUD: HudSnapshot = {
   fps: null,
   frameMs: null,
   graphicsPreset: DEFAULT_SETTINGS.graphicsPreset,
+  rayTracingEnabled: DEFAULT_SETTINGS.rayTracingEnabled,
+  portalWindowMode: DEFAULT_SETTINGS.portalWindowMode,
   targetPriority: DEFAULT_SETTINGS.targetPriority,
   autoAimEnabled: DEFAULT_SETTINGS.autoAimEnabled,
   keybindings: { ...DEFAULT_KEYBINDINGS },

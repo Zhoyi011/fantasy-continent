@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/game/rules.test.ts src/game/graphics.test.ts src/game/platformProfile.test.ts src/game/hudLayout.test.ts src/engine/hd2d/math.test.ts src/engine/hd2d/spriteSheetConfig.test.ts src/services/peerRoom.test.ts src/services/installRecommendation.test.ts src/services/pwaRegister.test.ts",
+    "test": "tsx --test src/game/rules.test.ts src/game/graphics.test.ts src/game/platformProfile.test.ts src/game/hudLayout.test.ts src/engine/hd2d/math.test.ts src/engine/hd2d/environmentGeometry.test.ts src/engine/hd2d/landmarkGeometry.test.ts src/engine/hd2d/portalTransition.test.ts src/engine/hd2d/portalProjectionLogic.test.ts src/engine/hd2d/rayTracing.test.ts src/engine/hd2d/spriteSheetConfig.test.ts src/services/peerRoom.test.ts src/services/installRecommendation.test.ts src/services/pwaRegister.test.ts",
     "gen:icons": "node scripts/generate-icons.mjs",
     "gen:version": "node scripts/generate-version-json.mjs",
     "cap:sync": "npm run build && cap sync android",

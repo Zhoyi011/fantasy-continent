@@ -4,6 +4,8 @@ import type {
   GraphicsPresetId,
   RenderQualityBudget,
   SunLightingState,
+  WeatherKind,
+  WorldId,
 } from '../../game/types';
 import {
   applyPlatformBudgetCaps,
@@ -34,6 +36,12 @@ import { ProceduralTextureBank } from './ThreeTextures';
 import { ThreeVfx } from './ThreeVfx';
 import { ThreeWeather } from './ThreeWeather';
 import { ThreeWorld } from './ThreeWorld';
+import {
+  probeRayTracingSupport,
+  resolveActiveRayTracingMode,
+  type RayTracingMode,
+  type RayTracingSupportInfo,
+} from './rayTracing';
 
 export interface ThreeStageDiagnostics {
   ready: boolean;
@@ -63,6 +71,25 @@ export interface ThreeStageDiagnostics {
   shadowMapType: number;
   fogDensity: number;
   sunDirection: [number, number, number];
+  grassCount: number;
+  flowerCount: number;
+  grassCapacity: number;
+  flowerCapacity: number;
+  rayTracingEnabled: boolean;
+  rayTracingMode: RayTracingMode;
+  rayTracingSupport: RayTracingSupportInfo;
+  bounceLightActive: boolean;
+  rtPassAllocated: boolean;
+  rtPassActive: boolean;
+  portalWindowEnabled: boolean;
+  portalPreviewWorld: WorldId | null;
+  portalRtAllocated: boolean;
+  portalRtActive: boolean;
+  portalPreloadedWorld: WorldId | null;
+  portalPrebakedChunks: number;
+  portalChunkHandoffCount: number;
+  portalTargetWeather: WeatherKind | null;
+  portalTargetSunStrength: number | null;
 }
 
 export class ThreeStage {
@@ -80,6 +107,9 @@ export class ThreeStage {
 
   private readonly isSoftwareGl: boolean;
   private readonly rendererLabel: string;
+  private readonly rayTracingSupport: RayTracingSupportInfo;
+  private lastRayTracingEnabled = false;
+  private lastRayTracingMode: RayTracingMode = 'off';
   private readonly platformProfileId: PlatformProfileId;
   private platformLimits: PlatformRenderLimits;
   private effectiveDpr = 1;
@@ -98,6 +128,7 @@ export class ThreeStage {
 
   private lastCenterWx = 0;
   private lastCenterWy = 0;
+  private lastCameraFov = 38;
   private lastShadowKey = '';
   private shadowFrameCounter = 0;
 
@@ -114,7 +145,7 @@ export class ThreeStage {
     vw: number,
     vh: number,
     dpr: number,
-    userPreset: GraphicsPresetId = 'high_mid'
+    userPreset: GraphicsPresetId = 'medium'
   ) {
     this.mountEl = mountEl;
     this.vw = Math.max(1, vw);
@@ -140,6 +171,7 @@ export class ThreeStage {
     }
     this.rendererLabel = label;
     this.isSoftwareGl = /swiftshader|llvmpipe|software|mesa offscreen/i.test(label);
+    this.rayTracingSupport = probeRayTracingSupport(gl, label, this.isSoftwareGl);
 
     this.platformProfileId = detectPlatformProfileId(undefined, { viewportWidth: this.vw });
     this.platformLimits = resolvePlatformRenderLimits(this.platformProfileId, {
@@ -212,7 +244,7 @@ export class ThreeStage {
     vw: number,
     vh: number,
     dpr: number,
-    userPreset: GraphicsPresetId = 'high_mid'
+    userPreset: GraphicsPresetId = 'medium'
   ): ThreeStage | null {
     try {
       return new ThreeStage(mountEl, vw, vh, dpr, userPreset);
@@ -225,11 +257,15 @@ export class ThreeStage {
     return !this.disposed && !this.contextLost;
   }
 
+  public getRayTracingSupport(): RayTracingSupportInfo {
+    return this.rayTracingSupport;
+  }
+
   public resize(
     vw: number,
     vh: number,
     dpr: number,
-    userPreset: GraphicsPresetId = 'high_mid'
+    userPreset: GraphicsPresetId = 'medium'
   ): void {
     if (this.disposed) return;
     this.vw = Math.max(1, vw);
@@ -301,6 +337,12 @@ export class ThreeStage {
     quality: RenderQualityBudget;
     sun: SunLightingState;
     weather: EffectiveWeatherVisuals;
+    weatherSeedOffset?: number;
+    portalTargetWorld?: WorldData | null;
+    portalTargetFogBitmap?: Uint8Array | null;
+    portalTargetFogRevision?: number;
+    forcedTargetWeather?: WeatherKind | null;
+    cameraZoomBoost?: number;
   }): void {
     if (!this.isReady()) return;
 
@@ -330,6 +372,12 @@ export class ThreeStage {
       quality,
       sun,
       weather,
+      weatherSeedOffset = 0,
+      portalTargetWorld = null,
+      portalTargetFogBitmap = null,
+      portalTargetFogRevision = 0,
+      forcedTargetWeather = null,
+      cameraZoomBoost = 0,
     } = params;
 
     const shakeX = camShake > 0 ? (Math.random() - 0.5) * 2 * camShake : 0;
@@ -339,10 +387,15 @@ export class ThreeStage {
     this.lastCenterWx = centerWx;
     this.lastCenterWy = centerWy;
 
-    // 1. Update HD-2D Perspective Camera
+    // 1. Update HD-2D Perspective Camera (with subtle smooth walk-through portal zoom)
     const pose = computeHd2dCameraPose(centerWx, centerWy, this.vw, this.vh);
-    this.camera.fov = pose.fovDeg;
-    this.camera.aspect = pose.aspect;
+    const desiredFov = pose.fovDeg * (1 - clampNum(cameraZoomBoost, 0, 0.28));
+    if (Math.abs(desiredFov - this.lastCameraFov) > 0.02 || this.camera.aspect !== pose.aspect) {
+      this.camera.fov = desiredFov;
+      this.camera.aspect = pose.aspect;
+      this.camera.updateProjectionMatrix();
+      this.lastCameraFov = desiredFov;
+    }
     this.camera.position.set(pose.position.x, pose.position.y, pose.position.z);
     this.camera.lookAt(pose.target.x, pose.target.y, pose.target.z);
     this.camera.updateMatrixWorld();
@@ -351,6 +404,15 @@ export class ThreeStage {
     const targetZ = pose.target.z;
 
     const effectiveQuality = applyPlatformBudgetCaps(quality, this.platformLimits);
+    const rtMode = resolveActiveRayTracingMode(
+      effectiveQuality.rayTracingEnabled,
+      this.rayTracingSupport,
+      this.post.getStatus().rtFallbackActive
+    );
+    const rayTracingEnhanced = rtMode === 'enhanced' || rtMode === 'native';
+    const rayTracingStrength = rayTracingEnhanced ? 1.0 : rtMode === 'software_fallback' ? 0.35 : 0.0;
+    this.lastRayTracingEnabled = effectiveQuality.rayTracingEnabled;
+    this.lastRayTracingMode = rtMode;
 
     // 2. Solar & Local Lights
     this.lighting.update({
@@ -376,21 +438,26 @@ export class ThreeStage {
       isSoftwareGl: this.isSoftwareGl,
       maxLocalLights: this.platformLimits.maxLocalLights,
       shadowMapMax: this.platformLimits.shadowMapMax,
+      rtShadowMapMax: this.platformLimits.rtShadowMapMax,
+      rayTracingActive: rayTracingEnhanced,
     });
 
     // 3. Chunked PBR Terrain, Reflective Specular Water, Instanced Trees & Rocks, Landmarks
     const waterSpecularStrength =
-      effectiveQuality.lightingQuality === 'off'
+      effectiveQuality.lightingQuality === 'off' && !rayTracingEnhanced
         ? 0
         : effectiveQuality.waterSpecular
         ? effectiveQuality.lightingQuality === 'cinematic'
-          ? 1.18
+          ? 1.32
           : effectiveQuality.lightingQuality === 'high'
-          ? 0.96
+          ? 1.02
           : 0.72
+        : rayTracingEnhanced
+        ? 0.9
         : 0.25;
 
     this.world3d.update({
+      renderer: this.renderer,
       world,
       atlas,
       centerX: targetX,
@@ -399,6 +466,8 @@ export class ThreeStage {
       fogRevision,
       gameTime,
       dt,
+      cycleProgress: sun.cycleProgress,
+      weatherSeedOffset,
       weather,
       sunDir: this.lighting.sunWorldDir,
       sunColorRgb: sun.sunColorRgb,
@@ -407,12 +476,25 @@ export class ThreeStage {
       warnings,
       bossRespawns,
       dungeonCleared,
+      preset: effectiveQuality.preset,
+      isSoftwareGl: this.isSoftwareGl,
       chunkTilePx: this.platformLimits.chunkTilePx,
       chunkViewRadius: this.platformLimits.chunkViewRadius,
       maxCachedChunks: this.platformLimits.maxCachedChunks,
       maxChunksBakedPerFrame: this.platformLimits.maxChunksBakedPerFrame,
       useMipmapsOnTerrain: this.platformLimits.useMipmapsOnTerrain,
       treeSwayHz: this.platformLimits.treeSwayHz,
+      maxGrassTufts: effectiveQuality.maxGrassTufts,
+      maxFlowerClusters: effectiveQuality.maxFlowerClusters,
+      foliageRadiusX: effectiveQuality.foliageRadiusX,
+      foliageRadiusZ: effectiveQuality.foliageRadiusZ,
+      denseFoliageBoost: effectiveQuality.preset === 'extreme',
+      rayTracingStrength,
+      portalWindowEnabled: effectiveQuality.portalWindowEnabled,
+      portalTargetWorld,
+      portalTargetFogBitmap,
+      portalTargetFogRevision,
+      forcedTargetWeather,
     });
 
     // 4. Upright 2.5D Cutout Actors & Loot
@@ -495,6 +577,7 @@ export class ThreeStage {
       sunScreenUv: this.lighting.sunScreenUv,
       gameTime,
       lightningFlash,
+      rayTracingActive: rayTracingEnhanced,
     });
   }
 
@@ -507,6 +590,8 @@ export class ThreeStage {
     const len = Math.hypot(dx, dy, dz) || 1;
     const fog = this.scene.fog as THREE.FogExp2 | null;
     const postSt = this.post.getStatus();
+    const foliageSt = this.world3d.getFoliageStats();
+    const portalSt = this.world3d.getPortalPreviewStatus();
     const info = this.renderer.info;
     return {
       ready: this.isReady(),
@@ -536,6 +621,25 @@ export class ThreeStage {
       shadowMapType: this.renderer.shadowMap.type,
       fogDensity: fog?.density ?? 0,
       sunDirection: [dx / len, dy / len, dz / len],
+      grassCount: foliageSt.grassCount,
+      flowerCount: foliageSt.flowerCount,
+      grassCapacity: foliageSt.grassCapacity,
+      flowerCapacity: foliageSt.flowerCapacity,
+      rayTracingEnabled: this.lastRayTracingEnabled,
+      rayTracingMode: this.lastRayTracingMode,
+      rayTracingSupport: this.rayTracingSupport,
+      bounceLightActive: this.lighting.isBounceLightActive(),
+      rtPassAllocated: postSt.rtPassAllocated,
+      rtPassActive: postSt.rtPassActive,
+      portalWindowEnabled: portalSt.portalWindowEnabled,
+      portalPreviewWorld: portalSt.portalPreviewWorld,
+      portalRtAllocated: portalSt.portalRtAllocated,
+      portalRtActive: portalSt.portalRtActive,
+      portalPreloadedWorld: portalSt.portalPreloadedWorld,
+      portalPrebakedChunks: portalSt.portalPrebakedChunks,
+      portalChunkHandoffCount: portalSt.portalChunkHandoffCount,
+      portalTargetWeather: portalSt.portalTargetWeather,
+      portalTargetSunStrength: portalSt.portalTargetSunStrength,
     };
   }
 

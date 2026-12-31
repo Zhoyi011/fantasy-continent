@@ -10,6 +10,7 @@ import {
   resolveSpriteSheetFrame,
   type ActorActionInputState,
   type ActorSpriteConfig,
+  type IdleSpriteAction,
   type ResolvedSpriteFrame,
 } from './spriteSheetConfig';
 
@@ -124,6 +125,7 @@ export class ActorSpriteSheetManager {
     state: ActorActionInputState;
     lastHorizontalDir: 'left' | 'right';
     idleElapsedSec: number;
+    idleOverride?: { action: IdleSpriteAction; elapsedSec: number } | null;
     slotWidthPx: number;
     slotHeightPx: number;
     slotAnchorX: number;
@@ -138,7 +140,12 @@ export class ActorSpriteSheetManager {
     this.ensureClassSheetsRequested(params.classId);
 
     const requestedDir = resolveFacingDirection(params.state.facingAng);
-    const actionInfo = resolveActorAction(params.state, params.idleElapsedSec, cfg);
+    const actionInfo = resolveActorAction(
+      params.state,
+      params.idleElapsedSec,
+      cfg,
+      params.idleOverride
+    );
     const frame = resolveSpriteSheetFrame(
       cfg,
       requestedDir,
@@ -157,7 +164,7 @@ export class ActorSpriteSheetManager {
       frame.classId,
       frame.resolvedDir,
       frame.row,
-      frame.frameIndex,
+      frame.col,
       canvasW,
       canvasH
     );

@@ -9,11 +9,14 @@ import {
   createWeatherSystemState,
   DEFAULT_GRAPHICS_PRESET,
   expDampFactor,
+  FOLIAGE_DENSITY_BY_PRESET,
   FpsWindowTracker,
   getRenderQualityBudget,
   GRAPHICS_PRESET_CONFIGS,
   GRAPHICS_PRESET_META,
+  migrateLegacyGraphicsPresetId,
   resolveGraphicsPresetFromDetails,
+  resolvePortalWindowEnabled,
   stepWeatherSystem,
 } from './graphics';
 import {
@@ -76,11 +79,19 @@ test('FpsWindowTracker computes real average FPS from frame timestamps and reset
   assert.equal(tracker.recordFrame(10000), null);
 });
 
-test('five graphics presets and custom detail resolution behave deterministically', () => {
-  assert.equal(DEFAULT_GRAPHICS_PRESET, 'high_mid');
-  assert.equal(DEFAULT_SETTINGS.graphicsPreset, 'high_mid');
+test('four graphics presets, legacy migration, foliage budgets, and custom detail resolution behave deterministically', () => {
+  assert.equal(DEFAULT_GRAPHICS_PRESET, 'medium');
+  assert.equal(DEFAULT_SETTINGS.graphicsPreset, 'medium');
   assert.equal(DEFAULT_SETTINGS.showFps, false);
-  assert.equal(GRAPHICS_PRESET_META.length, 5);
+  assert.equal(DEFAULT_SETTINGS.rayTracingEnabled, false);
+  assert.deepEqual(
+    GRAPHICS_PRESET_META.map((m) => m.id),
+    ['low', 'medium', 'high', 'extreme']
+  );
+  assert.deepEqual(
+    GRAPHICS_PRESET_META.map((m) => m.label),
+    ['流畅', '标准', '超高', '极限']
+  );
 
   // Ensure every built-in preset has a unique 4-tuple
   const tuples = new Set(
@@ -89,56 +100,121 @@ test('five graphics presets and custom detail resolution behave deterministicall
       return `${cfg.particleQuality}|${cfg.weatherQuality}|${cfg.shadowQuality}|${cfg.lightingQuality}`;
     })
   );
-  assert.equal(tuples.size, 5);
+  assert.equal(tuples.size, 4);
+
+  // Legacy preset ID migration
+  assert.equal(migrateLegacyGraphicsPresetId('high_mid'), 'medium');
+  assert.equal(migrateLegacyGraphicsPresetId('ultra'), 'high');
+  assert.equal(migrateLegacyGraphicsPresetId('extreme'), 'extreme');
+  assert.equal(migrateLegacyGraphicsPresetId('bogus'), null);
 
   const lowSettings = applyGraphicsPresetToSettings(DEFAULT_SETTINGS, 'low');
-  assert.equal(lowSettings.graphicsPreset, 'low');
+  const medSettings = applyGraphicsPresetToSettings(DEFAULT_SETTINGS, 'medium');
+  const highSettings = applyGraphicsPresetToSettings(DEFAULT_SETTINGS, 'high');
+  const extremeSettings = applyGraphicsPresetToSettings(DEFAULT_SETTINGS, 'extreme');
+
   const lowBudget = getRenderQualityBudget(lowSettings);
+  const medBudget = getRenderQualityBudget(medSettings);
+  const highBudget = getRenderQualityBudget(highSettings);
+  const extremeBudget = getRenderQualityBudget(extremeSettings);
+
   assert.equal(lowBudget.dynamicShadows, false);
   assert.equal(lowBudget.useWebGlPost, false);
   assert.equal(lowBudget.volumetricSunbeams, 0);
 
-  const ultraSettings = applyGraphicsPresetToSettings(DEFAULT_SETTINGS, 'ultra');
-  assert.equal(ultraSettings.graphicsPreset, 'ultra');
-  const ultraBudget = getRenderQualityBudget(ultraSettings);
-  assert.equal(ultraBudget.dynamicShadows, true);
-  assert.equal(ultraBudget.softShadows, true);
-  assert.equal(ultraBudget.useWebGlPost, true);
-  assert.equal(ultraBudget.volumetricSunbeams, 1);
-  assert.ok(ultraBudget.bloomStrength > lowBudget.bloomStrength);
+  assert.equal(highBudget.dynamicShadows, true);
+  assert.equal(highBudget.softShadows, true);
+  assert.equal(highBudget.useWebGlPost, true);
+
+  assert.equal(extremeBudget.dynamicShadows, true);
+  assert.equal(extremeBudget.softShadows, true);
+  assert.equal(extremeBudget.useWebGlPost, true);
+  assert.equal(extremeBudget.volumetricSunbeams, 1);
+  assert.ok(extremeBudget.bloomStrength > highBudget.bloomStrength);
+  assert.ok(extremeBudget.maxGrassTufts > highBudget.maxGrassTufts);
+  assert.ok(highBudget.maxGrassTufts > medBudget.maxGrassTufts);
+  assert.ok(medBudget.maxGrassTufts > lowBudget.maxGrassTufts);
+  assert.equal(extremeBudget.maxGrassTufts, FOLIAGE_DENSITY_BY_PRESET.extreme.maxGrassTufts);
+  assert.equal(extremeBudget.maxFlowerClusters, FOLIAGE_DENSITY_BY_PRESET.extreme.maxFlowerClusters);
+
+  // rayTracingEnabled stays independent when switching presets or editing sub-details
+  const withRt = applyGraphicsPresetToSettings({ ...extremeSettings, rayTracingEnabled: true }, 'low');
+  assert.equal(withRt.graphicsPreset, 'low');
+  assert.equal(withRt.rayTracingEnabled, true);
+  const customWithRt = applyGraphicsDetailChange(withRt, { shadowQuality: 'blob' });
+  assert.equal(customWithRt.graphicsPreset, 'custom');
+  assert.equal(customWithRt.rayTracingEnabled, true);
 
   // Altering a sub-setting switches preset to 'custom'
-  const custom = applyGraphicsDetailChange(ultraSettings, { shadowQuality: 'off' });
+  const custom = applyGraphicsDetailChange(extremeSettings, { shadowQuality: 'off' });
   assert.equal(custom.graphicsPreset, 'custom');
   assert.equal(custom.shadowQuality, 'off');
 
   // Reverting sub-setting restores exact built-in preset id
   const reverted = applyGraphicsDetailChange(custom, { shadowQuality: 'soft_long' });
-  assert.equal(reverted.graphicsPreset, 'ultra');
-  assert.equal(resolveGraphicsPresetFromDetails(reverted), 'ultra');
+  assert.equal(reverted.graphicsPreset, 'extreme');
+  assert.equal(resolveGraphicsPresetFromDetails(reverted), 'extreme');
+
+  // Portal other-world window auto-gating: enabled ONLY on high (超高) and extreme (极限) by default
+  assert.equal(resolvePortalWindowEnabled('auto', 'low', 'off'), false);
+  assert.equal(resolvePortalWindowEnabled('auto', 'medium', 'basic'), false);
+  assert.equal(resolvePortalWindowEnabled('auto', 'high', 'high'), true);
+  assert.equal(resolvePortalWindowEnabled('auto', 'extreme', 'cinematic'), true);
+  assert.equal(resolvePortalWindowEnabled('on', 'low', 'off'), true);
+  assert.equal(resolvePortalWindowEnabled('off', 'extreme', 'cinematic'), false);
+
+  assert.equal(lowBudget.portalWindowEnabled, false);
+  assert.equal(medBudget.portalWindowEnabled, false);
+  assert.equal(highBudget.portalWindowEnabled, true);
+  assert.equal(extremeBudget.portalWindowEnabled, true);
+
+  // portalWindowMode persists cleanly across preset & detail changes
+  const forcedPortalOn = applyGraphicsPresetToSettings({ ...extremeSettings, portalWindowMode: 'on' }, 'low');
+  assert.equal(forcedPortalOn.portalWindowMode, 'on');
+  assert.equal(getRenderQualityBudget(forcedPortalOn).portalWindowEnabled, true);
+  const forcedPortalOff = applyGraphicsDetailChange(
+    { ...extremeSettings, portalWindowMode: 'off' },
+    { shadowQuality: 'blob' }
+  );
+  assert.equal(forcedPortalOff.portalWindowMode, 'off');
+  assert.equal(getRenderQualityBudget(forcedPortalOff).portalWindowEnabled, false);
 });
 
 test('graphics preferences sanitize, persist to localStorage, and merge safely', () => {
   const sanitized = sanitizeGameSettings({
     ...DEFAULT_SETTINGS,
-    graphicsPreset: 'ultra',
+    graphicsPreset: 'extreme',
     particleQuality: 'ultra',
     weatherQuality: 'ultra',
     shadowQuality: 'soft_long',
     lightingQuality: 'cinematic',
     showFps: true,
+    rayTracingEnabled: true,
   });
-  assert.equal(sanitized.graphicsPreset, 'ultra');
+  assert.equal(sanitized.graphicsPreset, 'extreme');
   assert.equal(sanitized.showFps, true);
+  assert.equal(sanitized.rayTracingEnabled, true);
+
+  // Legacy saved preset migrates safely
+  const migrated = sanitizeGameSettings({
+    graphicsPreset: 'high_mid' as never,
+    particleQuality: 'medium',
+    weatherQuality: 'medium',
+    shadowQuality: 'blob',
+    lightingQuality: 'basic',
+  });
+  assert.equal(migrated.graphicsPreset, 'medium');
 
   // Corrupted settings fall back cleanly
   const recovered = sanitizeGameSettings({
     graphicsPreset: 'bogus' as never,
     particleQuality: 'bogus' as never,
     showFps: 'yes' as never,
+    rayTracingEnabled: 'yes' as never,
   });
-  assert.equal(recovered.graphicsPreset, 'high_mid');
+  assert.equal(recovered.graphicsPreset, 'medium');
   assert.equal(recovered.showFps, false);
+  assert.equal(recovered.rayTracingEnabled, false);
 
   const prefs = sanitizeGraphicsPrefs({
     graphicsPreset: 'custom',
@@ -147,9 +223,13 @@ test('graphics preferences sanitize, persist to localStorage, and merge safely',
     shadowQuality: 'directional',
     lightingQuality: 'cinematic',
     showFps: true,
+    rayTracingEnabled: true,
+    portalWindowMode: 'on',
   });
   assert.equal(prefs.graphicsPreset, 'custom');
   assert.equal(prefs.showFps, true);
+  assert.equal(prefs.rayTracingEnabled, true);
+  assert.equal(prefs.portalWindowMode, 'on');
 
   // Exercise localStorage persistence + merge round-trip
   const store = new Map<string, string>();
@@ -170,12 +250,16 @@ test('graphics preferences sanitize, persist to localStorage, and merge safely',
     assert.ok(loaded !== null);
     assert.equal(loaded.graphicsPreset, 'custom');
     assert.equal(loaded.weatherQuality, 'low');
+    assert.equal(loaded.rayTracingEnabled, true);
+    assert.equal(loaded.portalWindowMode, 'on');
 
     const merged = mergeStoredGraphicsPrefsIntoSettings(DEFAULT_SETTINGS);
     assert.equal(merged.graphicsPreset, 'custom');
     assert.equal(merged.weatherQuality, 'low');
     assert.equal(merged.lightingQuality, 'cinematic');
     assert.equal(merged.showFps, true);
+    assert.equal(merged.rayTracingEnabled, true);
+    assert.equal(merged.portalWindowMode, 'on');
   } finally {
     (globalThis as { localStorage?: Storage }).localStorage = origLs;
   }

@@ -832,6 +832,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
   weatherQuality: DEFAULT_GRAPHICS_DETAILS.weatherQuality,
   shadowQuality: DEFAULT_GRAPHICS_DETAILS.shadowQuality,
   lightingQuality: DEFAULT_GRAPHICS_DETAILS.lightingQuality,
+  rayTracingEnabled: false,
+  portalWindowMode: 'auto',
   showFps: false,
   keybindings: { ...DEFAULT_KEYBINDINGS },
 };
@@ -1041,6 +1043,14 @@ export function sanitizeGameSettings(raw: unknown): GameSettings {
     weatherQuality: details.weatherQuality,
     shadowQuality: details.shadowQuality,
     lightingQuality: details.lightingQuality,
+    rayTracingEnabled:
+      typeof s.rayTracingEnabled === 'boolean'
+        ? s.rayTracingEnabled
+        : DEFAULT_SETTINGS.rayTracingEnabled,
+    portalWindowMode:
+      s.portalWindowMode === 'on' || s.portalWindowMode === 'off' || s.portalWindowMode === 'auto'
+        ? s.portalWindowMode
+        : DEFAULT_SETTINGS.portalWindowMode,
     showFps: typeof s.showFps === 'boolean' ? s.showFps : DEFAULT_SETTINGS.showFps,
     keybindings: sanitizeKeybindings(s.keybindings),
   };

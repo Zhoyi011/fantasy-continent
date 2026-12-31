@@ -1064,8 +1064,6 @@ function generateGrandCity(
     }
   }
   paintDisc(tiles, cx, cy, 15.0, T_SAND);
-  paintDisc(tiles, cx, cy, 3.2, T_WATER); // 中央喷泉水池
-  paintDisc(tiles, cx, cy, 1.4, T_SAND);
 
   // 王城城墙 (r = 37.2 ~ 39.2) 带四向宽阔 9 格王城正门
   for (let y = cy - 41; y <= cy + 41; y++) {
@@ -1084,6 +1082,9 @@ function generateGrandCity(
   // 4. 笔直十字白金主大道（跨护城河石桥直抵城外东西南北端）
   carveCorridor(tiles, 18, cy, w - 19, cy, 2, T_SAND, true);
   carveCorridor(tiles, cx, 18, cx, h - 19, 2, T_SAND, true);
+  // 恢复中央喷泉水池（避免十字大道将其覆盖为孤立石桥方块）
+  paintDisc(tiles, cx, cy, 3.2, T_WATER);
+  paintDisc(tiles, cx, cy, 1.4, T_SAND);
 
   // 清晰几何八边形外环驰道（无缝串起 5 大城郊领主，绝无杂乱断头路）
   carveSplineRoad(

@@ -24,6 +24,7 @@ export interface PlatformRenderLimits {
   actorTexScale: 1 | 2;
   maxLocalLights: number;
   shadowMapMax: 512 | 1024 | 2048;
+  rtShadowMapMax: 512 | 1024 | 2048;
   bloomScale: number;
   allowComposer: boolean;
   allowDof: boolean;
@@ -73,9 +74,11 @@ export function resolvePlatformRenderLimits(
   const vh = hints?.viewportHeight ?? 720;
   const area = vw * vh;
   const cores = hints?.hardwareConcurrency ?? 4;
-  const preset: GraphicsPresetId = hints?.userPreset ?? 'high_mid';
-  const isHighOrUltra = preset === 'high' || preset === 'ultra';
-  const isUltra = preset === 'ultra';
+  const preset: GraphicsPresetId = hints?.userPreset ?? 'medium';
+  const isLow = preset === 'low';
+  const isMedium = preset === 'medium';
+  const isHigh = preset === 'high';
+  const isExtreme = preset === 'extreme';
 
   if (profileId === 'desktop') {
     // Tauri Windows / Linux / macOS native desktop client
@@ -86,16 +89,17 @@ export function resolvePlatformRenderLimits(
         dprCap: 1.0,
         chunkTilePx: 32,
         chunkViewRadius: 1,
-        maxCachedChunks: 18,
+        maxCachedChunks: isLow ? 14 : 18,
         maxChunksBakedPerFrame: 2,
         actorTexScale: 1,
-        maxLocalLights: 4,
+        maxLocalLights: isLow ? 2 : 4,
         shadowMapMax: 512,
-        bloomScale: 0.35,
+        rtShadowMapMax: 512,
+        bloomScale: 0.3,
         allowComposer: false,
         allowDof: false,
         allowEnvIbl: false,
-        treeSwayHz: 15,
+        treeSwayHz: 12,
         particleCapScale: 0.55,
         useMipmapsOnTerrain: false,
         terrainNormalSize: 256,
@@ -104,25 +108,36 @@ export function resolvePlatformRenderLimits(
       };
     }
 
+    const dprCap = isLow
+      ? 1.0
+      : isMedium
+      ? 1.15
+      : isHigh
+      ? 1.5
+      : area <= 2_600_000
+      ? 2.0
+      : 1.75;
+
     return {
       profileId,
       label: '桌面客户端（Windows/Linux）',
-      dprCap: isHighOrUltra && area <= 1_900_000 ? 1.5 : 1.25,
-      chunkTilePx: isUltra && cores >= 6 ? 48 : 32,
-      chunkViewRadius: 2,
-      maxCachedChunks: 30,
-      maxChunksBakedPerFrame: 2,
-      actorTexScale: isUltra && cores >= 6 ? 2 : 1,
-      maxLocalLights: isUltra ? 8 : 5,
-      shadowMapMax: isUltra ? 2048 : 1024,
-      bloomScale: 0.28,
+      dprCap,
+      chunkTilePx: isExtreme && cores >= 6 ? 48 : 32,
+      chunkViewRadius: isLow || isMedium ? 1 : 2,
+      maxCachedChunks: isLow ? 14 : isMedium ? 18 : isHigh ? 26 : 34,
+      maxChunksBakedPerFrame: isExtreme ? 3 : 2,
+      actorTexScale: isExtreme && cores >= 6 ? 2 : 1,
+      maxLocalLights: isLow ? 2 : isMedium ? 3 : isHigh ? 5 : 8,
+      shadowMapMax: isLow ? 512 : isMedium ? 512 : isHigh ? 1024 : 2048,
+      rtShadowMapMax: 2048,
+      bloomScale: isExtreme ? 0.32 : 0.26,
       allowComposer: true,
-      allowDof: isUltra,
+      allowDof: isHigh || isExtreme,
       allowEnvIbl: true,
-      treeSwayHz: 12,
-      particleCapScale: 0.9,
-      useMipmapsOnTerrain: true,
-      terrainNormalSize: isUltra ? 512 : 256,
+      treeSwayHz: isExtreme ? 24 : isHigh ? 16 : 10,
+      particleCapScale: isLow ? 0.65 : isMedium ? 0.8 : isHigh ? 0.92 : 1.0,
+      useMipmapsOnTerrain: isHigh || isExtreme,
+      terrainNormalSize: isExtreme ? 512 : 256,
       hudIdleIntervalSec: 0.5,
       hudActiveIntervalSec: 0.2,
     };
@@ -133,20 +148,21 @@ export function resolvePlatformRenderLimits(
     return {
       profileId,
       label: '移动客户端（APK/触控端）',
-      dprCap: isSoftwareGl ? 1.0 : 1.25,
+      dprCap: isSoftwareGl ? 1.0 : isLow ? 1.0 : isMedium ? 1.1 : isExtreme ? 1.35 : 1.25,
       chunkTilePx: 32,
       chunkViewRadius: 1,
-      maxCachedChunks: 16,
+      maxCachedChunks: isLow ? 12 : isMedium ? 14 : 18,
       maxChunksBakedPerFrame: 1,
       actorTexScale: 1,
-      maxLocalLights: isSoftwareGl ? 3 : 4,
-      shadowMapMax: isSoftwareGl ? 512 : 1024,
-      bloomScale: 0.25,
+      maxLocalLights: isSoftwareGl || isLow ? 2 : isMedium ? 3 : isExtreme ? 5 : 4,
+      shadowMapMax: isSoftwareGl || isLow || isMedium ? 512 : 1024,
+      rtShadowMapMax: isSoftwareGl ? 512 : 1024,
+      bloomScale: 0.24,
       allowComposer: !isSoftwareGl,
       allowDof: false,
       allowEnvIbl: !isSoftwareGl,
       treeSwayHz: 8,
-      particleCapScale: isSoftwareGl ? 0.45 : 0.6,
+      particleCapScale: isSoftwareGl ? 0.45 : isLow ? 0.45 : 0.6,
       useMipmapsOnTerrain: false,
       terrainNormalSize: 256,
       hudIdleIntervalSec: 0.55,
@@ -162,16 +178,17 @@ export function resolvePlatformRenderLimits(
       dprCap: 1.0,
       chunkTilePx: 32,
       chunkViewRadius: 1,
-      maxCachedChunks: 16,
+      maxCachedChunks: isLow ? 12 : 16,
       maxChunksBakedPerFrame: 2,
       actorTexScale: 1,
-      maxLocalLights: 3,
+      maxLocalLights: isLow ? 2 : 3,
       shadowMapMax: 512,
-      bloomScale: 0.3,
+      rtShadowMapMax: 512,
+      bloomScale: 0.26,
       allowComposer: false,
       allowDof: false,
       allowEnvIbl: false,
-      treeSwayHz: 12,
+      treeSwayHz: 10,
       particleCapScale: 0.5,
       useMipmapsOnTerrain: false,
       terrainNormalSize: 256,
@@ -181,25 +198,38 @@ export function resolvePlatformRenderLimits(
   }
 
   const tightViewport = area > 1_600_000 || cores <= 4;
+  const browserDpr = isLow
+    ? 1.0
+    : isMedium
+    ? 1.15
+    : isHigh
+    ? tightViewport
+      ? 1.25
+      : 1.5
+    : tightViewport
+    ? 1.5
+    : 1.75;
+
   return {
     profileId,
     label: '网页浏览器',
-    dprCap: tightViewport ? 1.25 : 1.5,
+    dprCap: browserDpr,
     chunkTilePx: 32,
-    chunkViewRadius: tightViewport && !isUltra ? 1 : 2,
-    maxCachedChunks: tightViewport ? 20 : 26,
-    maxChunksBakedPerFrame: 1,
+    chunkViewRadius: isLow || isMedium || (tightViewport && !isExtreme) ? 1 : 2,
+    maxCachedChunks: isLow ? 14 : isMedium ? 18 : tightViewport ? 22 : isExtreme ? 30 : 24,
+    maxChunksBakedPerFrame: isExtreme ? 2 : 1,
     actorTexScale: 1,
-    maxLocalLights: isUltra ? 5 : 4,
-    shadowMapMax: isUltra && cores >= 6 ? 2048 : 1024,
-    bloomScale: 0.24,
+    maxLocalLights: isLow ? 2 : isMedium ? 3 : isExtreme ? 6 : 4,
+    shadowMapMax: isLow || isMedium ? 512 : isHigh ? 1024 : cores >= 6 ? 2048 : 1024,
+    rtShadowMapMax: cores >= 6 ? 2048 : 1024,
+    bloomScale: isExtreme ? 0.3 : 0.24,
     allowComposer: true,
-    allowDof: isUltra,
+    allowDof: isHigh || isExtreme,
     allowEnvIbl: true,
-    treeSwayHz: 10,
-    particleCapScale: 0.72,
-    useMipmapsOnTerrain: false,
-    terrainNormalSize: 256,
+    treeSwayHz: isExtreme ? 20 : isHigh ? 12 : 8,
+    particleCapScale: isLow ? 0.55 : isMedium ? 0.68 : isExtreme ? 0.92 : 0.78,
+    useMipmapsOnTerrain: isExtreme,
+    terrainNormalSize: isExtreme && cores >= 6 ? 512 : 256,
     hudIdleIntervalSec: 0.5,
     hudActiveIntervalSec: 0.2,
   };
@@ -214,23 +244,30 @@ export function applyPlatformBudgetCaps(
 ): RenderQualityBudget {
   const particleCapScale = Math.max(0.25, Math.min(1.0, limits.particleCapScale));
   const heavyTier = budget.lightingQuality === 'high' || budget.lightingQuality === 'cinematic';
-  // Only high/cinematic run the multi-pass EffectComposer; low/medium/enhanced use direct ACES rendering for crisp FPS
-  const useComposer = budget.useWebGlPost && limits.allowComposer && heavyTier;
-  const dofStrength = limits.allowDof && useComposer ? budget.dofStrength : 0;
+  // High/cinematic run the multi-pass EffectComposer; enabling Ray Tracing on a hardware GPU also allows composer for the lazy RT enhancement pass
+  const wantRtComposer = budget.rayTracingEnabled && limits.allowComposer;
+  const useComposer = (budget.useWebGlPost && heavyTier && limits.allowComposer) || wantRtComposer;
+  const dofStrength = limits.allowDof && useComposer && heavyTier ? budget.dofStrength : 0;
+  const activeShadowMax = budget.rayTracingEnabled ? limits.rtShadowMapMax : limits.shadowMapMax;
+
+  // Keep foliage capped gently on mobile/software GL while preserving full extreme lushness on desktop/browsers
+  const foliageScale = limits.profileId === 'mobile_apk' ? 0.62 : 1.0;
 
   return {
     ...budget,
     particleScale: budget.particleScale * particleCapScale,
     ambientParticleCap: Math.max(
-      budget.ambientParticleCap > 0 ? 8 : 0,
+      budget.ambientParticleCap > 0 ? 6 : 0,
       Math.round(budget.ambientParticleCap * particleCapScale)
     ),
     weatherParticleScale: budget.weatherParticleScale * particleCapScale,
     useWebGlPost: useComposer,
-    bloomStrength: useComposer ? budget.bloomStrength : 0,
-    sunShaftStrength: useComposer ? budget.sunShaftStrength : 0,
+    bloomStrength: useComposer && heavyTier ? budget.bloomStrength : 0,
+    sunShaftStrength: useComposer && heavyTier ? budget.sunShaftStrength : 0,
     dofStrength,
-    softShadows: budget.softShadows && limits.shadowMapMax >= 1024,
+    softShadows: budget.softShadows && activeShadowMax >= 1024,
+    maxGrassTufts: Math.max(80, Math.round(budget.maxGrassTufts * foliageScale)),
+    maxFlowerClusters: Math.max(18, Math.round(budget.maxFlowerClusters * foliageScale)),
   };
 }
 
@@ -254,7 +291,7 @@ export function getSuggestedPresetForPlatform(
   profileId: PlatformProfileId,
   isSoftwareGl: boolean
 ): BuiltInGraphicsPresetId {
-  if (isSoftwareGl) return 'medium';
+  if (isSoftwareGl) return 'low';
   if (profileId === 'mobile_apk') return 'medium';
-  return 'high_mid';
+  return 'medium';
 }

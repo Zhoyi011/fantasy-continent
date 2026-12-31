@@ -137,7 +137,7 @@ export default defineConfig(({ mode }) => {
           globIgnores: ['**/version.json', '**/assets/aistudio/**'],
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/version\.json$/],
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           runtimeCaching: [
             {
               urlPattern: /\/version\.json(?:\?.*)?$/i,

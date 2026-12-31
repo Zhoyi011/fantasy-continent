@@ -14,6 +14,7 @@ import {
   type WorldData,
 } from '../world';
 import type { WorldId } from '../../game/types';
+import { sampleMeadowGrassHsl } from './grassScatter';
 
 export const CHUNK_TILES = 16;
 export const CHUNK_TILE_PX = 32; // Default 512x512 chunk (4x faster bake & memory vs 1024x1024)
@@ -163,13 +164,15 @@ function createWaterNormalMap(size: number): THREE.CanvasTexture {
     for (let x = 0; x < size; x++) {
       const u = (x / size) * TAU;
       h[y * size + x] =
-        Math.sin(u * 3 + v * 2) * 0.45 +
-        Math.cos(u * 6 - v * 4) * 0.25 +
-        Math.sin(u * 9 + v * 7) * 0.14;
+        Math.sin(u * 3 + v * 2) * 0.38 +
+        Math.cos(u * 5 - v * 4) * 0.26 +
+        Math.sin(u * 8 + v * 6) * 0.16 +
+        Math.cos(u * 13 - v * 11) * 0.09 +
+        Math.sin(u * 2 - v * 7) * 0.12;
     }
   }
 
-  const strength = 2.6;
+  const strength = 3.1;
   for (let y = 0; y < size; y++) {
     const ym = (y - 1 + size) % size;
     const yp = (y + 1) % size;
@@ -637,19 +640,39 @@ export function bakeTerrainChunkCanvas(
 
       if (t === T_WATER) {
         hasWater = true;
-        // Deep water bed beneath translucent reflective water plane
-        const depth = clamp(0.4 + macro * 0.6, 0, 1);
+        // Depth-varied riverbed beneath translucent animated water plane (shallower sandy shelf near banks)
+        const nearLand = nUp !== T_WATER || nDn !== T_WATER || nLf !== T_WATER || nRt !== T_WATER;
+        const depth = clamp((nearLand ? 0.18 : 0.55) + macro * 0.45, 0, 1);
         ctx.fillStyle = isW2
-          ? `hsl(${12 + depth * 12}, 72%, ${12 + depth * 7}%)`
+          ? `hsl(${16 + depth * 8}, 68%, ${nearLand ? 24 : 12 + depth * 6}%)`
           : isDungeon
-          ? `hsl(${264 + depth * 10}, 44%, ${13 + depth * 6}%)`
-          : `hsl(${203 + depth * 8}, 58%, ${14 + depth * 8}%)`;
+          ? `hsl(${256 + depth * 12}, 44%, ${nearLand ? 22 : 12 + depth * 6}%)`
+          : `hsl(${196 + depth * 10}, ${nearLand ? 46 : 58}%, ${nearLand ? 28 : 12 + depth * 8}%)`;
         ctx.fillRect(px, py, S, S);
-        // Submerged river cobbles / glowing ember veins
-        ctx.fillStyle = isW2 ? 'rgba(249, 115, 22, 0.2)' : 'rgba(56, 189, 248, 0.14)';
-        ctx.beginPath();
-        ctx.ellipse(px + 18 + h0 * 28, py + 18 + h1 * 28, 12 + h0 * 8, 6 + h1 * 5, h0 * Math.PI, 0, TAU);
-        ctx.fill();
+        // Subtle sunlit sandy shelf strip adjacent to land banks
+        if (nearLand) {
+          ctx.fillStyle = isW2 ? 'rgba(251, 146, 60, 0.22)' : isDungeon ? 'rgba(129, 140, 248, 0.18)' : 'rgba(194, 178, 138, 0.24)';
+          if (nUp !== T_WATER) ctx.fillRect(px, py, S, S * 0.24);
+          if (nDn !== T_WATER) ctx.fillRect(px, py + S * 0.76, S, S * 0.24);
+          if (nLf !== T_WATER) ctx.fillRect(px, py, S * 0.24, S);
+          if (nRt !== T_WATER) ctx.fillRect(px + S * 0.76, py, S * 0.24, S);
+        }
+        // Submerged smooth river cobbles & caustic flecks
+        const cobbleCount = nearLand ? 3 : 2;
+        for (let k = 0; k < cobbleCount; k++) {
+          const cx0 = px + 10 + hash2(tx, ty, 617 + k * 29) * (S - 20);
+          const cy0 = py + 10 + hash2(tx, ty, 691 + k * 31) * (S - 20);
+          ctx.fillStyle = isW2
+            ? `rgba(249, 115, 22, ${nearLand ? 0.24 : 0.16})`
+            : isDungeon
+            ? `rgba(139, 92, 246, ${nearLand ? 0.22 : 0.14})`
+            : nearLand
+            ? 'rgba(125, 211, 252, 0.2)'
+            : 'rgba(56, 189, 248, 0.14)';
+          ctx.beginPath();
+          ctx.ellipse(cx0, cy0, 6 + h0 * 6, 3.8 + h1 * 4, (h0 + k) * Math.PI, 0, TAU);
+          ctx.fill();
+        }
         continue;
       }
 
@@ -679,71 +702,123 @@ export function bakeTerrainChunkCanvas(
             ctx.fill();
           }
         } else {
-          // Continuous lush meadow / royal garden / scorched ashland
-          const hue = isW2
-            ? 340 + macro * 18
-            : isCity
-            ? 112 + macro * 14
-            : 96 + macro * 22;
-          const sat = isW2 ? 24 + micro * 12 : isCity ? 34 + micro * 10 : 30 + micro * 12;
-          const lum = isW2
-            ? 14 + macro * 6 + micro * 3
-            : isCity
-            ? 24 + macro * 7 + micro * 4
-            : 21 + macro * 8 + micro * 4;
-          ctx.fillStyle = `hsl(${hue.toFixed(1)}, ${sat.toFixed(1)}%, ${lum.toFixed(1)}%)`;
-          ctx.fillRect(px, py, S, S);
+          // Seamless continuous meadow base using 4x4 sub-tile world-space fbm (eliminates square grid seams)
+          const sub = 4;
+          const cell = S / sub;
+          for (let sy = 0; sy < sub; sy++) {
+            const wy = ty + (sy + 0.5) / sub;
+            for (let sx = 0; sx < sub; sx++) {
+              const wx = tx + (sx + 0.5) / sub;
+              const sMacro = fbm(wx * 0.14, wy * 0.14, seed + 19);
+              const sMicro = fbm(wx * 0.42, wy * 0.42, seed + 83);
+              const hsl = sampleMeadowGrassHsl(world.worldId, sMacro, sMicro);
+              ctx.fillStyle = `hsl(${hsl.h.toFixed(1)}, ${hsl.s.toFixed(1)}%, ${hsl.l.toFixed(1)}%)`;
+              ctx.fillRect(px + sx * cell - 0.5, py + sy * cell - 0.5, cell + 1, cell + 1);
+            }
+          }
 
-          // Organic moss/clover patches
+          const baseHsl = sampleMeadowGrassHsl(world.worldId, macro, micro);
+          const hue = baseHsl.h;
+          const sat = baseHsl.s;
+          const lum = baseHsl.l;
+
+          // Layered soft sunlit dapple + cool moss/clover hollow patches
           ctx.fillStyle = isW2
-            ? `hsla(${10 + macro * 14}, 38%, 11%, 0.28)`
-            : `hsla(${hue + 8}, ${sat + 10}%, ${lum - 5}%, 0.3)`;
+            ? `hsla(${10 + macro * 14}, 38%, 11%, 0.3)`
+            : `hsla(${hue + 9}, ${clamp(sat + 12, 0, 100)}%, ${clamp(lum - 6, 8, 60)}%, 0.28)`;
           ctx.beginPath();
           ctx.ellipse(
             px + 14 + h0 * 36,
             py + 14 + h1 * 36,
-            16 + micro * 10,
-            11 + macro * 8,
+            18 + micro * 11,
+            13 + macro * 8,
             h0 * Math.PI,
             0,
             TAU
           );
           ctx.fill();
 
-          // Detailed multi-blade grass tufts (continuous world scatter)
-          const tuftCount = t === T_TREE ? 5 : 4;
-          for (let k = 0; k < tuftCount; k++) {
-            const gx = px + 8 + hash2(tx, ty, 701 + k) * (S - 16);
-            const gy = py + 12 + hash2(tx, ty, 809 + k) * (S - 18);
-            ctx.strokeStyle = isW2
-              ? `hsla(${16 + h0 * 18}, 74%, ${38 + micro * 14}%, 0.42)`
-              : `hsla(${hue + 6}, ${sat + 18}%, ${lum + 13}%, 0.56)`;
-            ctx.lineWidth = 1.6;
+          if (!isW2) {
+            // Warm sunlit meadow highlight patch
+            ctx.fillStyle = `hsla(${hue - 8}, ${clamp(sat + 14, 0, 100)}%, ${clamp(lum + 10, 12, 70)}%, 0.22)`;
             ctx.beginPath();
-            ctx.moveTo(gx, gy + 3);
-            ctx.quadraticCurveTo(gx - 3, gy - 4, gx - 5, gy - 7);
-            ctx.moveTo(gx, gy + 3);
-            ctx.quadraticCurveTo(gx + 0.5, gy - 5, gx + 1, gy - 8);
-            ctx.moveTo(gx, gy + 3);
-            ctx.quadraticCurveTo(gx + 3.5, gy - 4, gx + 5, gy - 6.5);
+            ctx.ellipse(
+              px + 12 + h1 * 40,
+              py + 12 + h0 * 40,
+              15 + macro * 9,
+              11 + micro * 7,
+              h1 * Math.PI,
+              0,
+              TAU
+            );
+            ctx.fill();
+          }
+
+          // Subtle soft clover clusters (3-leaf silhouettes) for grounded botanical storytelling
+          if (!isW2 && h1 > 0.32) {
+            const cCount = isCity ? 2 : 3;
+            for (let cl = 0; cl < cCount; cl++) {
+              const cx = px + 10 + hash2(tx, ty, 613 + cl * 17) * (S - 20);
+              const cy = py + 10 + hash2(tx, ty, 647 + cl * 23) * (S - 20);
+              const ca = hash2(tx, ty, 677 + cl * 11) * TAU;
+              ctx.fillStyle = `hsla(${hue + 14}, ${clamp(sat + 16, 0, 100)}%, ${clamp(lum + 7, 12, 65)}%, 0.42)`;
+              for (let lf = 0; lf < 3; lf++) {
+                const a = ca + (lf * TAU) / 3;
+                ctx.beginPath();
+                ctx.arc(cx + Math.cos(a) * 2.5, cy + Math.sin(a) * 2.5, 2.0, 0, TAU);
+                ctx.fill();
+              }
+            }
+          }
+
+          // Soft grounded meadow tufts (kept subtle so 3D instanced grass blades & flowers pop cleanly)
+          const tuftCount = isW2 ? 3 : t === T_TREE ? 5 : 4;
+          ctx.lineCap = 'round';
+          for (let k = 0; k < tuftCount; k++) {
+            const gx = px + 8 + hash2(tx, ty, 701 + k * 13) * (S - 16);
+            const gy = py + 11 + hash2(tx, ty, 809 + k * 17) * (S - 16);
+            const sc = 0.72 + hash2(tx, ty, 853 + k * 7) * 0.42;
+            const lean = (hash2(tx, ty, 881 + k * 11) - 0.5) * 2.6;
+
+            // Soft root ambient occlusion dab
+            ctx.fillStyle = isW2 ? 'rgba(18, 6, 8, 0.18)' : 'rgba(18, 42, 22, 0.18)';
+            ctx.beginPath();
+            ctx.ellipse(gx, gy + 2.4, 4.8 * sc, 2.0 * sc, 0, 0, TAU);
+            ctx.fill();
+
+            // Subtle tonal blade strokes
+            ctx.strokeStyle = isW2
+              ? `hsla(${16 + h0 * 18}, 68%, ${36 + micro * 12}%, 0.36)`
+              : `hsla(${hue - 3 + (k % 3) * 4}, ${clamp(sat + 14, 0, 100)}%, ${clamp(lum + 8 + (k & 1) * 4, 15, 62)}%, 0.38)`;
+            ctx.lineWidth = 1.45 * sc;
+            ctx.beginPath();
+            ctx.moveTo(gx - 0.5, gy + 2.2);
+            ctx.quadraticCurveTo(gx - 3.0 * sc + lean, gy - 3.0 * sc, gx - 4.6 * sc + lean, gy - 5.6 * sc);
+            ctx.moveTo(gx, gy + 2.2);
+            ctx.quadraticCurveTo(gx + lean * 0.5, gy - 4.0 * sc, gx + 0.6 * sc + lean, gy - 6.8 * sc);
+            ctx.moveTo(gx + 0.6, gy + 2.2);
+            ctx.quadraticCurveTo(gx + 3.0 * sc + lean, gy - 3.2 * sc, gx + 4.4 * sc + lean, gy - 5.4 * sc);
             ctx.stroke();
           }
 
-          // Wildflower clusters & ember specks
-          if (h0 > 0.78 && t === T_GRASS) {
+          // Sparse tiny ground petals complementing the 3D wildflower clusters
+          if (h0 > 0.72 && t === T_GRASS) {
             const fx = px + 14 + h1 * 36;
             const fy = py + 14 + ((h0 * 13.7) % 1) * 36;
-            ctx.fillStyle = isW2
-              ? 'rgba(251, 146, 60, 0.68)'
+            const petalCol = isW2
+              ? 'rgba(251, 146, 60, 0.55)'
               : isCity
-              ? '#fef08a'
-              : h1 > 0.5
-              ? '#fde68a'
-              : '#fbcfe8';
+              ? h1 > 0.5 ? 'rgba(254, 240, 138, 0.68)' : 'rgba(251, 207, 232, 0.68)'
+              : h1 > 0.66
+              ? 'rgba(254, 249, 195, 0.68)'
+              : h1 > 0.33
+              ? 'rgba(251, 207, 232, 0.68)'
+              : 'rgba(186, 230, 253, 0.68)';
+            ctx.fillStyle = petalCol;
             for (let f = 0; f < 3; f++) {
-              const a = (f * TAU) / 3 + h0 * 4;
+              const a = (f * TAU) / 3 + h0 * 5;
               ctx.beginPath();
-              ctx.arc(fx + Math.cos(a) * 4.5, fy + Math.sin(a) * 4.5, 2.2, 0, TAU);
+              ctx.arc(fx + Math.cos(a) * 3.0, fy + Math.sin(a) * 3.0, 1.5, 0, TAU);
               ctx.fill();
             }
           }
@@ -959,37 +1034,61 @@ export function bakeTerrainChunkCanvas(
       } else if (t === T_SAND || t === T_DIRT) {
         // Soft grass/moss creep & rounded stone curbing bordering grass (reduces stair-step look)
         if ((isCity || !isW2) && t === T_SAND && (nUp === T_GRASS || nDn === T_GRASS || nLf === T_GRASS || nRt === T_GRASS)) {
-          const mossCol = isCity ? 'rgba(66, 114, 70, 0.34)' : 'rgba(58, 106, 62, 0.38)';
-          ctx.fillStyle = mossCol;
+          const mossCol = isCity ? 'rgba(66, 128, 72, 0.42)' : 'rgba(64, 120, 68, 0.44)';
+          const bladeCol = isCity ? 'rgba(98, 174, 88, 0.55)' : 'rgba(108, 172, 82, 0.55)';
           const drawGrassCreep = (side: 'top' | 'bot' | 'left' | 'right') => {
+            ctx.fillStyle = mossCol;
             ctx.beginPath();
             if (side === 'top') {
               ctx.moveTo(px, py);
               ctx.lineTo(px + S, py);
               ctx.lineTo(px + S, py + 7);
-              ctx.quadraticCurveTo(px + S * 0.68, py + 12, px + S * 0.48, py + 6);
-              ctx.quadraticCurveTo(px + S * 0.22, py + 11, px, py + 6);
+              ctx.quadraticCurveTo(px + S * 0.68, py + 14, px + S * 0.48, py + 6);
+              ctx.quadraticCurveTo(px + S * 0.22, py + 13, px, py + 6);
             } else if (side === 'bot') {
               ctx.moveTo(px, py + S);
               ctx.lineTo(px + S, py + S);
               ctx.lineTo(px + S, py + S - 7);
-              ctx.quadraticCurveTo(px + S * 0.68, py + S - 12, px + S * 0.48, py + S - 6);
-              ctx.quadraticCurveTo(px + S * 0.22, py + S - 11, px, py + S - 6);
+              ctx.quadraticCurveTo(px + S * 0.68, py + S - 14, px + S * 0.48, py + S - 6);
+              ctx.quadraticCurveTo(px + S * 0.22, py + S - 13, px, py + S - 6);
             } else if (side === 'left') {
               ctx.moveTo(px, py);
               ctx.lineTo(px, py + S);
               ctx.lineTo(px + 7, py + S);
-              ctx.quadraticCurveTo(px + 12, py + S * 0.68, px + 6, py + S * 0.48);
-              ctx.quadraticCurveTo(px + 11, py + S * 0.22, px + 6, py);
+              ctx.quadraticCurveTo(px + 14, py + S * 0.68, px + 6, py + S * 0.48);
+              ctx.quadraticCurveTo(px + 13, py + S * 0.22, px + 6, py);
             } else {
               ctx.moveTo(px + S, py);
               ctx.lineTo(px + S, py + S);
               ctx.lineTo(px + S - 7, py + S);
-              ctx.quadraticCurveTo(px + S - 12, py + S * 0.68, px + S - 6, py + S * 0.48);
-              ctx.quadraticCurveTo(px + S - 11, py + S * 0.22, px + S - 6, py);
+              ctx.quadraticCurveTo(px + S - 14, py + S * 0.68, px + S - 6, py + S * 0.48);
+              ctx.quadraticCurveTo(px + S - 13, py + S * 0.22, px + S - 6, py);
             }
             ctx.closePath();
             ctx.fill();
+
+            // Tiny overlapping grass blades softening the stone plaza curb
+            ctx.strokeStyle = bladeCol;
+            ctx.lineWidth = 1.6;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            for (let b = 0; b < 4; b++) {
+              const tOff = 10 + b * 14 + (hash2(tx, ty, 951 + b) - 0.5) * 6;
+              if (side === 'top') {
+                ctx.moveTo(px + tOff, py + 1);
+                ctx.lineTo(px + tOff + (b & 1 ? 2 : -2), py + 9);
+              } else if (side === 'bot') {
+                ctx.moveTo(px + tOff, py + S - 1);
+                ctx.lineTo(px + tOff + (b & 1 ? 2 : -2), py + S - 9);
+              } else if (side === 'left') {
+                ctx.moveTo(px + 1, py + tOff);
+                ctx.lineTo(px + 9, py + tOff + (b & 1 ? 2 : -2));
+              } else {
+                ctx.moveTo(px + S - 1, py + tOff);
+                ctx.lineTo(px + S - 9, py + tOff + (b & 1 ? 2 : -2));
+              }
+            }
+            ctx.stroke();
           };
           if (nUp === T_GRASS) drawGrassCreep('top');
           if (nDn === T_GRASS) drawGrassCreep('bot');
@@ -997,7 +1096,7 @@ export function bakeTerrainChunkCanvas(
           if (nRt === T_GRASS) drawGrassCreep('right');
 
           if (isCity) {
-            ctx.fillStyle = 'rgba(250, 204, 21, 0.16)';
+            ctx.fillStyle = 'rgba(250, 204, 21, 0.18)';
             if (nUp === T_GRASS) ctx.fillRect(px + 4, py + 2, S - 8, 3);
             if (nDn === T_GRASS) ctx.fillRect(px + 4, py + S - 5, S - 8, 3);
             if (nLf === T_GRASS) ctx.fillRect(px + 2, py + 4, 3, S - 8);
@@ -1005,31 +1104,32 @@ export function bakeTerrainChunkCanvas(
           }
         }
 
-        const shoreCol = isW2 ? 'rgba(251, 146, 60, 0.36)' : 'rgba(186, 230, 253, 0.42)';
-        const foamCol = isW2 ? 'rgba(253, 186, 116, 0.52)' : 'rgba(240, 249, 255, 0.58)';
+        // Subtle wet-stone / damp-bank rim hugging water edges (animated sea-foam is handled in the GPU water shader)
+        const shoreCol = isW2 ? 'rgba(69, 26, 3, 0.28)' : 'rgba(15, 38, 56, 0.26)';
+        const foamCol = isW2 ? 'rgba(251, 146, 60, 0.20)' : 'rgba(125, 211, 252, 0.20)';
         if (nUp === T_WATER) {
           ctx.fillStyle = shoreCol;
-          ctx.fillRect(px, py, S, 8);
+          ctx.fillRect(px, py, S, 4);
           ctx.fillStyle = foamCol;
-          ctx.fillRect(px + 6, py + 2, S - 12, 2.5);
+          ctx.fillRect(px, py, S, 1.5);
         }
         if (nDn === T_WATER) {
           ctx.fillStyle = shoreCol;
-          ctx.fillRect(px, py + S - 8, S, 8);
+          ctx.fillRect(px, py + S - 4, S, 4);
           ctx.fillStyle = foamCol;
-          ctx.fillRect(px + 6, py + S - 4.5, S - 12, 2.5);
+          ctx.fillRect(px, py + S - 1.5, S, 1.5);
         }
         if (nLf === T_WATER) {
           ctx.fillStyle = shoreCol;
-          ctx.fillRect(px, py, 8, S);
+          ctx.fillRect(px, py, 4, S);
           ctx.fillStyle = foamCol;
-          ctx.fillRect(px + 2, py + 6, 2.5, S - 12);
+          ctx.fillRect(px, py, 1.5, S);
         }
         if (nRt === T_WATER) {
           ctx.fillStyle = shoreCol;
-          ctx.fillRect(px + S - 8, py, 8, S);
+          ctx.fillRect(px + S - 4, py, 4, S);
           ctx.fillStyle = foamCol;
-          ctx.fillRect(px + S - 4.5, py + 6, 2.5, S - 12);
+          ctx.fillRect(px + S - 1.5, py, 1.5, S);
         }
       }
 
@@ -1167,6 +1267,138 @@ export function buildChunkWaterQuadData(
   }
 
   return { positions, normals, uvs, indices, quadCount };
+}
+
+export interface ChunkWaterSurfaceData extends ChunkWaterQuadData {
+  /** Per-vertex shoreline proximity in [0, 1]: 1 = touching land/bridge/rock, 0.42 = shallow shelf, 0 = deep water. */
+  shore: Float32Array;
+}
+
+/**
+ * Shoreline-aware per-tile water surface geometry strictly restricted to `T_WATER` tiles.
+ * Computes smooth corner shoreline factors from neighboring tiles so the water shader can draw
+ * shallow turquoise absorption, animated lapping shoreline foam, and deep-water caustics seamlessly
+ * without spilling onto bridges, banks, or plazas.
+ */
+export function buildChunkWaterSurfaceData(
+  world: Pick<WorldData, 'width' | 'height' | 'tiles'>,
+  cxIdx: number,
+  cyIdx: number,
+  chunkTiles: number = CHUNK_TILES
+): ChunkWaterSurfaceData {
+  const baseTx = cxIdx * chunkTiles;
+  const baseTy = cyIdx * chunkTiles;
+  const half = chunkTiles * 0.5;
+
+  const isWaterAt = (tx: number, ty: number): boolean => {
+    if (tx < 0 || ty < 0 || tx >= world.width || ty >= world.height) return false;
+    const row = world.tiles[ty];
+    return Boolean(row && row[tx] === T_WATER);
+  };
+
+  // Sample shore factor at a tile grid corner (gx, gy) where tiles (gx-1..gx, gy-1..gy) meet
+  const cornerShore = (gx: number, gy: number): number => {
+    let landImmediate = 0;
+    for (let dy = -1; dy <= 0; dy++) {
+      for (let dx = -1; dx <= 0; dx++) {
+        if (!isWaterAt(gx + dx, gy + dy)) landImmediate++;
+      }
+    }
+    if (landImmediate > 0) return 1.0;
+
+    // Secondary shallow coastal shelf ring
+    for (let dy = -2; dy <= 1; dy++) {
+      for (let dx = -2; dx <= 1; dx++) {
+        if (dx >= -1 && dx <= 0 && dy >= -1 && dy <= 0) continue;
+        if (!isWaterAt(gx + dx, gy + dy)) return 0.44;
+      }
+    }
+    return 0.0;
+  };
+
+  const coords: number[] = [];
+  for (let ly = 0; ly < chunkTiles; ly++) {
+    const ty = baseTy + ly;
+    if (ty < 0 || ty >= world.height) continue;
+    const row = world.tiles[ty];
+    if (!row) continue;
+    for (let lx = 0; lx < chunkTiles; lx++) {
+      const tx = baseTx + lx;
+      if (tx >= 0 && tx < world.width && row[tx] === T_WATER) {
+        coords.push(lx, ly);
+      }
+    }
+  }
+
+  const quadCount = coords.length / 2;
+  const positions = new Float32Array(quadCount * 4 * 3);
+  const normals = new Float32Array(quadCount * 4 * 3);
+  const uvs = new Float32Array(quadCount * 4 * 2);
+  const shore = new Float32Array(quadCount * 4);
+  const indices = new Uint16Array(quadCount * 6);
+  const invTiles = 1 / chunkTiles;
+
+  for (let q = 0; q < quadCount; q++) {
+    const lx = coords[q * 2];
+    const ly = coords[q * 2 + 1];
+    const tx = baseTx + lx;
+    const ty = baseTy + ly;
+
+    const x0 = lx - half;
+    const x1 = lx + 1 - half;
+    const z0 = ly - half;
+    const z1 = ly + 1 - half;
+
+    const u0 = lx * invTiles;
+    const u1 = (lx + 1) * invTiles;
+    const v0 = 1 - ly * invTiles;
+    const v1 = 1 - (ly + 1) * invTiles;
+
+    const vb = q * 4;
+    const pBase = vb * 3;
+    // NW, SW, SE, NE
+    positions[pBase + 0] = x0;
+    positions[pBase + 1] = 0;
+    positions[pBase + 2] = z0;
+    positions[pBase + 3] = x0;
+    positions[pBase + 4] = 0;
+    positions[pBase + 5] = z1;
+    positions[pBase + 6] = x1;
+    positions[pBase + 7] = 0;
+    positions[pBase + 8] = z1;
+    positions[pBase + 9] = x1;
+    positions[pBase + 10] = 0;
+    positions[pBase + 11] = z0;
+
+    for (let k = 0; k < 4; k++) {
+      normals[pBase + k * 3 + 1] = 1;
+    }
+
+    const uvBase = vb * 2;
+    uvs[uvBase + 0] = u0;
+    uvs[uvBase + 1] = v0;
+    uvs[uvBase + 2] = u0;
+    uvs[uvBase + 3] = v1;
+    uvs[uvBase + 4] = u1;
+    uvs[uvBase + 5] = v1;
+    uvs[uvBase + 6] = u1;
+    uvs[uvBase + 7] = v0;
+
+    shore[vb + 0] = cornerShore(tx, ty);
+    shore[vb + 1] = cornerShore(tx, ty + 1);
+    shore[vb + 2] = cornerShore(tx + 1, ty + 1);
+    shore[vb + 3] = cornerShore(tx + 1, ty);
+
+    const iBase = q * 6;
+    indices[iBase + 0] = vb;
+    indices[iBase + 1] = vb + 1;
+    indices[iBase + 2] = vb + 2;
+    indices[iBase + 3] = vb;
+    indices[iBase + 4] = vb + 2;
+    indices[iBase + 5] = vb + 3;
+  }
+
+  return { positions, normals, uvs, shore, indices, quadCount };
 }
 
 /**

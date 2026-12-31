@@ -4,12 +4,19 @@ import {
   DEFAULT_GRAPHICS_PRESET,
   resolveGraphicsPresetFromDetails,
 } from '../game/graphics';
-import type { GameSettings, GraphicsDetailsConfig, GraphicsPresetId } from '../game/types';
+import type {
+  GameSettings,
+  GraphicsDetailsConfig,
+  GraphicsPresetId,
+  PortalWindowMode,
+} from '../game/types';
 
 export const GRAPHICS_PREFS_STORAGE_KEY = 'fantasy_rpg_graphics_prefs_v1';
 
 export interface PersistedGraphicsPrefs extends GraphicsDetailsConfig {
   graphicsPreset: GraphicsPresetId;
+  rayTracingEnabled: boolean;
+  portalWindowMode: PortalWindowMode;
   showFps: boolean;
 }
 
@@ -46,6 +53,11 @@ export function sanitizeGraphicsPrefs(raw: unknown): PersistedGraphicsPrefs {
   return {
     ...details,
     graphicsPreset: resolveGraphicsPresetFromDetails(details),
+    rayTracingEnabled: typeof obj.rayTracingEnabled === 'boolean' ? obj.rayTracingEnabled : false,
+    portalWindowMode:
+      obj.portalWindowMode === 'on' || obj.portalWindowMode === 'off' || obj.portalWindowMode === 'auto'
+        ? obj.portalWindowMode
+        : 'auto',
     showFps: typeof obj.showFps === 'boolean' ? obj.showFps : false,
   };
 }
@@ -63,7 +75,14 @@ export function loadGraphicsPrefs(): PersistedGraphicsPrefs | null {
 
 export function saveGraphicsPrefs(settings: Pick<
   GameSettings,
-  'graphicsPreset' | 'particleQuality' | 'weatherQuality' | 'shadowQuality' | 'lightingQuality' | 'showFps'
+  | 'graphicsPreset'
+  | 'particleQuality'
+  | 'weatherQuality'
+  | 'shadowQuality'
+  | 'lightingQuality'
+  | 'rayTracingEnabled'
+  | 'portalWindowMode'
+  | 'showFps'
 >): void {
   try {
     if (typeof localStorage === 'undefined') return;
@@ -81,6 +100,12 @@ export function mergeStoredGraphicsPrefsIntoSettings(settings: GameSettings): Ga
       {
         ...settings,
         graphicsPreset: settings.graphicsPreset ?? DEFAULT_GRAPHICS_PRESET,
+        rayTracingEnabled:
+          typeof settings.rayTracingEnabled === 'boolean' ? settings.rayTracingEnabled : false,
+        portalWindowMode:
+          settings.portalWindowMode === 'on' || settings.portalWindowMode === 'off'
+            ? settings.portalWindowMode
+            : 'auto',
         showFps: typeof settings.showFps === 'boolean' ? settings.showFps : false,
       },
       {}
@@ -93,6 +118,8 @@ export function mergeStoredGraphicsPrefsIntoSettings(settings: GameSettings): Ga
     weatherQuality: stored.weatherQuality,
     shadowQuality: stored.shadowQuality,
     lightingQuality: stored.lightingQuality,
+    rayTracingEnabled: stored.rayTracingEnabled,
+    portalWindowMode: stored.portalWindowMode,
     showFps: stored.showFps,
   };
 }

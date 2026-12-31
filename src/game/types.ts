@@ -515,7 +515,7 @@ export type KeybindingAction =
 
 export type KeybindingsConfig = Record<KeybindingAction, string>;
 
-export type GraphicsPresetId = 'low' | 'medium' | 'high_mid' | 'high' | 'ultra' | 'custom';
+export type GraphicsPresetId = 'low' | 'medium' | 'high' | 'extreme' | 'custom';
 
 export type BuiltInGraphicsPresetId = Exclude<GraphicsPresetId, 'custom'>;
 
@@ -549,7 +549,19 @@ export interface RenderQualityBudget extends GraphicsDetailsConfig {
   sunShaftStrength: number; // 0 .. 1
   rimLightStrength: number; // 0 .. 1
   useWebGlPost: boolean;
+  // 3D meadow foliage density budget (reuses pre-allocated InstancedMesh pools)
+  maxGrassTufts: number;
+  maxFlowerClusters: number;
+  foliageRadiusX: number;
+  foliageRadiusZ: number;
+  // Independent Ray Tracing toggle (compatible with all presets)
+  rayTracingEnabled: boolean;
+  // Portal dimensional window preview ('auto' = high/extreme only, or independent 'on' / 'off')
+  portalWindowMode: PortalWindowMode;
+  portalWindowEnabled: boolean;
 }
+
+export type PortalWindowMode = 'auto' | 'on' | 'off';
 
 export interface GameSettings {
   muted: boolean;
@@ -565,6 +577,8 @@ export interface GameSettings {
   weatherQuality: EffectQualityLevel;
   shadowQuality: ShadowQualityLevel;
   lightingQuality: LightingQualityLevel;
+  rayTracingEnabled: boolean;
+  portalWindowMode: PortalWindowMode;
   showFps: boolean;
   keybindings: KeybindingsConfig;
 }
@@ -850,6 +864,8 @@ export interface HudSnapshot {
   fps: number | null;
   frameMs: number | null;
   graphicsPreset: GraphicsPresetId;
+  rayTracingEnabled?: boolean;
+  portalWindowMode?: PortalWindowMode;
   keybindings: KeybindingsConfig;
   shopOpen: boolean;
   questOpen: boolean;

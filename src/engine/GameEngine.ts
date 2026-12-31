@@ -167,6 +167,14 @@ import { drawMinimap, renderWorld } from './renderer';
 import { ThreeStage } from './hd2d/ThreeStage';
 import { renderHd2dOverlay2d } from './hd2d/ThreeOverlay2d';
 import {
+  beginPortalTransition,
+  createIdlePortalTransition,
+  PORTAL_COOLDOWN_SEC,
+  shouldTriggerPortalWalkThrough,
+  stepPortalTransition,
+  type PortalTransitionState,
+} from './hd2d/portalTransition';
+import {
   normalizeAngle,
   shouldPauseWorldSimulation,
   stepRemotePlayerState,
@@ -327,6 +335,11 @@ export class GameEngine {
   private comboTimer = 0;
   private comboGoldenMilestoneNotified = false;
   private comboVignettePulse = 0;
+  private portalTransition: PortalTransitionState = createIdlePortalTransition();
+  private portalTransitionVeilAlpha = 0;
+  private portalTransitionZoomBoost = 0;
+  private portalCooldown = 0;
+  private preloadedPortalTarget: { key: string; world: WorldData } | null = null;
   private prefersReducedMotion =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -1370,13 +1383,21 @@ export class GameEngine {
         mountEl,
         this.vw,
         this.vh,
-        this.dpr,
-        this.account.settings?.graphicsPreset ?? 'high_mid'
+        Math.min(window.devicePixelRatio || 1, 2),
+        this.account.settings?.graphicsPreset ?? 'medium'
       );
       if (typeof window !== 'undefined') {
         (window as unknown as Record<string, unknown>).__FANTASY_DIAG__ = () => ({
           state: document.body.dataset.state,
           worldId: this.worldId,
+          playerX: Math.round(this.player.x),
+          playerY: Math.round(this.player.y),
+          portalX: Math.round(this.world.portal.x),
+          portalY: Math.round(this.world.portal.y),
+          moving: this.player.moving,
+          portalPhase: this.portalTransition.phase,
+          portalCooldown: Number(this.portalCooldown.toFixed(2)),
+          keysHeld: Object.keys(this.keys).filter((key) => Boolean(this.keys[key])),
           fps: this.liveFps,
           frameMs: this.liveFrameMs,
           three: this.threeStage?.getDiagnostics() ?? null,
@@ -1408,7 +1429,12 @@ export class GameEngine {
     }
     sfx.setSettings(cleanSettings);
     this.recalculateStats();
-    this.threeStage?.resize(this.vw, this.vh, this.dpr, cleanSettings.graphicsPreset);
+    this.threeStage?.resize(
+      this.vw,
+      this.vh,
+      Math.min(window.devicePixelRatio || 1, 2),
+      cleanSettings.graphicsPreset
+    );
     this.needsPausedRender = true;
     this.forceFullRedraw = true;
     this.emitHud();
@@ -1431,7 +1457,12 @@ export class GameEngine {
       this.liveFrameMs = null;
     }
     sfx.setSettings(clean);
-    this.threeStage?.resize(this.vw, this.vh, this.dpr, clean.graphicsPreset);
+    this.threeStage?.resize(
+      this.vw,
+      this.vh,
+      Math.min(window.devicePixelRatio || 1, 2),
+      clean.graphicsPreset
+    );
     this.needsPausedRender = true;
     this.forceFullRedraw = true;
     this.callbacks.onAccountChange(this.account, true);
@@ -1779,8 +1810,8 @@ export class GameEngine {
     this.threeStage?.resize(
       this.vw,
       this.vh,
-      this.dpr,
-      this.account.settings?.graphicsPreset ?? 'high_mid'
+      Math.min(window.devicePixelRatio || 1, 2),
+      this.account.settings?.graphicsPreset ?? 'medium'
     );
     this.needsPausedRender = true;
     this.forceFullRedraw = true;
@@ -3310,10 +3341,9 @@ export class GameEngine {
           this.emitHud();
           return;
         }
-        const nextFloor = (this.currentDungeonFloor ?? 1) + 1;
-        this.enterDungeonFloor(nextFloor);
+        this.startPortalTransition('dungeon');
       } else {
-        this.switchWorld(this.world.portal.targetWorld);
+        this.startPortalTransition(this.world.portal.targetWorld);
       }
     } else if (kind === 'dungeon_gate') {
       if (this.worldId === 'dungeon') {
@@ -3333,6 +3363,14 @@ export class GameEngine {
     }
   }
 
+  private startPortalTransition(targetWorld: WorldId): void {
+    if (!this.started) return;
+    if (this.portalTransition.phase !== 'idle') return;
+    this.portalTransition = beginPortalTransition(targetWorld);
+    this.portalTransitionVeilAlpha = 0;
+    this.portalTransitionZoomBoost = 0;
+  }
+
   public switchWorld(targetWorld: WorldId): void {
     if (!this.started) return;
     if (targetWorld === 'dungeon') {
@@ -3341,20 +3379,26 @@ export class GameEngine {
     }
     if (targetWorld === this.worldId) return;
 
+    this.portalCooldown = PORTAL_COOLDOWN_SEC;
     if (this.worldId !== 'dungeon') {
       this.worldChestsState[this.worldId] = this.world.chests.map((c) => (c.opened ? 1 : 0)).join('');
     }
     this.currentDungeonFloor = null;
     this.dungeonCleared = false;
     this.worldId = targetWorld;
-    this.world = generateFixedWorld(targetWorld, this.atlas, {
-      expandedOnline: this.playMode === 'online',
-    });
+    const expandedOnline = this.playMode === 'online';
+    const preloadKey = `${targetWorld}:${expandedOnline ? 1 : 0}:0`;
+    if (this.preloadedPortalTarget && this.preloadedPortalTarget.key === preloadKey) {
+      this.world = this.preloadedPortalTarget.world;
+    } else {
+      this.world = generateFixedWorld(targetWorld, this.atlas, {
+        expandedOnline,
+      });
+    }
+    this.preloadedPortalTarget = null;
     const chestStr = this.worldChestsState[targetWorld];
-    if (chestStr) {
-      for (let i = 0; i < this.world.chests.length && i < chestStr.length; i++) {
-        this.world.chests[i].opened = chestStr[i] === '1';
-      }
+    for (let i = 0; i < this.world.chests.length; i++) {
+      this.world.chests[i].opened = Boolean(chestStr && chestStr[i] === '1');
     }
 
     this.clearPooledEntities();
@@ -3430,13 +3474,20 @@ export class GameEngine {
       }
     }
 
+    this.portalCooldown = PORTAL_COOLDOWN_SEC;
     if (this.worldId !== 'dungeon') {
       this.worldChestsState[this.worldId] = this.world.chests.map((c) => (c.opened ? 1 : 0)).join('');
     }
     this.worldId = 'dungeon';
     this.currentDungeonFloor = targetFloor;
     this.dungeonCleared = false;
-    this.world = generateFixedWorld('dungeon', this.atlas, { dungeonFloor: targetFloor });
+    const dungeonPreloadKey = `dungeon:0:${targetFloor}`;
+    if (this.preloadedPortalTarget && this.preloadedPortalTarget.key === dungeonPreloadKey) {
+      this.world = this.preloadedPortalTarget.world;
+    } else {
+      this.world = generateFixedWorld('dungeon', this.atlas, { dungeonFloor: targetFloor });
+    }
+    this.preloadedPortalTarget = null;
 
     this.clearPooledEntities();
     this.boss = null;
@@ -3965,23 +4016,29 @@ export class GameEngine {
     return `${this.world.worldId}:${this.world.width}x${this.world.height}:${this.world.dungeonFloor ?? 0}`;
   }
 
-  private ensureActiveFogBitmap(): Uint8Array {
-    const key = this.getActiveFogKey();
-    const expectedLen = this.world.width * this.world.height;
+  private ensureFogBitmapForWorldData(worldData: WorldData, bumpRevision = true): Uint8Array {
+    const key = `${worldData.worldId}:${worldData.width}x${worldData.height}:${worldData.dungeonFloor ?? 0}`;
+    const expectedLen = worldData.width * worldData.height;
     let bmp = this.fogExploredByWorld[key];
     if (!bmp || bmp.length !== expectedLen) {
-      bmp = createFogBitmap(this.world.width, this.world.height);
-      const stx = Math.floor(this.world.spawnX / TILE);
-      const sty = Math.floor(this.world.spawnY / TILE);
+      bmp = createFogBitmap(worldData.width, worldData.height);
+      const stx = Math.floor(worldData.spawnX / TILE);
+      const sty = Math.floor(worldData.spawnY / TILE);
       const spawnRad =
-        this.world.safeRadius > 0
-          ? Math.max(12, Math.ceil(this.world.safeRadius / TILE) + 2)
+        worldData.safeRadius > 0
+          ? Math.max(12, Math.ceil(worldData.safeRadius / TILE) + 2)
           : 12;
-      revealFogCircle(bmp, this.world.width, this.world.height, stx, sty, spawnRad);
+      revealFogCircle(bmp, worldData.width, worldData.height, stx, sty, spawnRad);
       this.fogExploredByWorld[key] = bmp;
-      this.fogRevision++;
+      if (bumpRevision) {
+        this.fogRevision++;
+      }
     }
     return bmp;
+  }
+
+  private ensureActiveFogBitmap(): Uint8Array {
+    return this.ensureFogBitmapForWorldData(this.world, true);
   }
 
   private updatePlayerFogReveal(force = false): void {
@@ -4128,6 +4185,41 @@ export class GameEngine {
 
     if (!uiBlockingInput && !p.moving && !this.usingVirtualControls && p.swing <= 0 && !this.mouse.down) {
       p.facingAng = Math.atan2(this.mouse.wy - p.y, this.mouse.wx - p.x);
+    }
+
+    this.portalCooldown = Math.max(0, this.portalCooldown - dt);
+    if (this.portalTransition.phase !== 'idle') {
+      const res = stepPortalTransition(this.portalTransition, dt);
+      this.portalTransition = res.next;
+      this.portalTransitionVeilAlpha = res.veilAlpha;
+      this.portalTransitionZoomBoost = res.cameraZoomBoost;
+      if (res.shouldSwitchWorld && res.next.targetWorld) {
+        if (this.worldId === 'dungeon' && res.next.targetWorld === 'dungeon') {
+          this.enterDungeonFloor((this.currentDungeonFloor ?? 1) + 1);
+        } else {
+          this.switchWorld(res.next.targetWorld);
+        }
+        this.portalCooldown = PORTAL_COOLDOWN_SEC;
+      }
+    } else {
+      this.portalTransitionVeilAlpha = 0;
+      this.portalTransitionZoomBoost = 0;
+      if (
+        shouldTriggerPortalWalkThrough({
+          playerX: p.x,
+          playerY: p.y,
+          portalX: this.world.portal.x,
+          portalY: this.world.portal.y,
+          targetWorld: this.world.portal.targetWorld,
+          dungeonCleared: this.dungeonCleared,
+          portalCooldown: this.portalCooldown,
+          transitionPhase: this.portalTransition.phase,
+          uiBlockingInput,
+          playerMoving: p.moving,
+        })
+      ) {
+        this.startPortalTransition(this.world.portal.targetWorld);
+      }
     }
 
     p.cloak = Math.max(0, p.cloak - dt * 3.2);
@@ -8493,6 +8585,29 @@ export class GameEngine {
     const camShake = this.account.settings?.screenShake === false ? 0 : this.camShake;
 
     if (this.threeStage?.isReady()) {
+      let portalTargetWorld: WorldData | null = null;
+      let portalTargetFogBitmap: Uint8Array | null = null;
+      if (quality.portalWindowEnabled && this.world.portal.x > -500) {
+        const targetWorldId = this.world.portal.targetWorld;
+        const targetFloor = targetWorldId === 'dungeon' ? (this.currentDungeonFloor ?? 1) + 1 : 0;
+        const expandedOnline = targetWorldId !== 'dungeon' && this.playMode === 'online';
+        const preloadKey = `${targetWorldId}:${expandedOnline ? 1 : 0}:${targetFloor}`;
+        if (this.preloadedPortalTarget?.key !== preloadKey) {
+          this.preloadedPortalTarget = {
+            key: preloadKey,
+            world: generateFixedWorld(
+              targetWorldId,
+              this.atlas,
+              targetWorldId === 'dungeon' ? { dungeonFloor: targetFloor } : { expandedOnline }
+            ),
+          };
+        }
+        portalTargetWorld = this.preloadedPortalTarget.world;
+        portalTargetFogBitmap = this.ensureFogBitmapForWorldData(portalTargetWorld, false);
+      } else if (this.preloadedPortalTarget) {
+        this.preloadedPortalTarget = null;
+      }
+
       this.threeStage.updateAndRender({
         dt: renderDt,
         gameTime: this.gameTime,
@@ -8519,6 +8634,11 @@ export class GameEngine {
         quality,
         sun,
         weather: weatherVisuals,
+        weatherSeedOffset: this.weatherSeedOffset,
+        portalTargetWorld,
+        portalTargetFogBitmap,
+        portalTargetFogRevision: this.fogRevision,
+        cameraZoomBoost: this.portalTransitionZoomBoost,
       });
       renderHd2dOverlay2d(this.ctx, {
         vw: this.vw,
@@ -8537,6 +8657,8 @@ export class GameEngine {
         lightningFlash: this.lightningFlash,
         comboCount: this.comboCount,
         comboVignettePulse: this.comboVignettePulse,
+        portalTransitionVeilAlpha: this.portalTransitionVeilAlpha,
+        portalTransitionTintHex: this.portalTransition.tintHex,
         projectToScreen: (wx, wy, heightPx) => this.threeStage!.worldToScreenPx(wx, wy, heightPx),
       });
       return;
@@ -8679,7 +8801,9 @@ export class GameEngine {
       showFps: Boolean(this.account.settings?.showFps),
       fps: this.account.settings?.showFps ? this.liveFps : null,
       frameMs: this.account.settings?.showFps ? this.liveFrameMs : null,
-      graphicsPreset: this.account.settings?.graphicsPreset ?? 'high_mid',
+      graphicsPreset: this.account.settings?.graphicsPreset ?? 'medium',
+      rayTracingEnabled: Boolean(this.account.settings?.rayTracingEnabled),
+      portalWindowMode: this.account.settings?.portalWindowMode ?? 'auto',
       targetPriority: this.account.settings?.targetPriority ?? 'nearest',
       autoAimEnabled: this.account.settings?.autoAimEnabled ?? true,
       keybindings: { ...(this.account.settings?.keybindings ?? DEFAULT_KEYBINDINGS) },

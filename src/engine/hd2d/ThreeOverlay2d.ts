@@ -29,6 +29,8 @@ export interface Hd2dOverlayParams {
   lightningFlash: number;
   comboCount: number;
   comboVignettePulse: number;
+  portalTransitionVeilAlpha?: number;
+  portalTransitionTintHex?: string;
   projectToScreen: (wx: number, wy: number, heightPx?: number) => { sx: number; sy: number; visible: boolean };
 }
 
@@ -61,6 +63,8 @@ export function renderHd2dOverlay2d(ctx: CanvasRenderingContext2D, params: Hd2dO
     lightningFlash,
     comboCount,
     comboVignettePulse,
+    portalTransitionVeilAlpha = 0,
+    portalTransitionTintHex = '#38bdf8',
     projectToScreen,
   } = params;
 
@@ -71,7 +75,7 @@ export function renderHd2dOverlay2d(ctx: CanvasRenderingContext2D, params: Hd2dO
 
   // 1. Landmark Badges & Signpost Labels
   if (world.altar.x > -500) {
-    const p = projectToScreen(world.altar.x, world.altar.y, 62);
+    const p = projectToScreen(world.altar.x, world.altar.y, 84);
     if (p.visible && onScreen(p.sx, p.sy)) {
       ctx.save();
       ctx.textAlign = 'center';
@@ -89,7 +93,7 @@ export function renderHd2dOverlay2d(ctx: CanvasRenderingContext2D, params: Hd2dO
   }
 
   if (world.socialBoard && world.socialBoard.x > -500) {
-    const p = projectToScreen(world.socialBoard.x, world.socialBoard.y, 42);
+    const p = projectToScreen(world.socialBoard.x, world.socialBoard.y, 82);
     if (p.visible && onScreen(p.sx, p.sy)) {
       ctx.save();
       ctx.textAlign = 'center';
@@ -104,7 +108,7 @@ export function renderHd2dOverlay2d(ctx: CanvasRenderingContext2D, params: Hd2dO
   }
 
   if (world.portal.x > -500) {
-    const p = projectToScreen(world.portal.x, world.portal.y, 50);
+    const p = projectToScreen(world.portal.x, world.portal.y, 146);
     if (p.visible && onScreen(p.sx, p.sy)) {
       const isDungeonNext = world.portal.targetWorld === 'dungeon';
       const locked = isDungeonNext && !dungeonCleared;
@@ -425,5 +429,23 @@ export function renderHd2dOverlay2d(ctx: CanvasRenderingContext2D, params: Hd2dO
     g.addColorStop(1, `rgba(251,146,60,${pulseAlpha.toFixed(3)})`);
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, vw, vh);
+  }
+
+  // 9. Smooth Luminous Portal World-Transition Cross-Dissolve Veil
+  if (portalTransitionVeilAlpha > 0.005) {
+    const a = clamp(portalTransitionVeilAlpha, 0, 1);
+    ctx.save();
+    const rad = Math.max(vw, vh) * 0.78;
+    const g = ctx.createRadialGradient(vw * 0.5, vh * 0.5, rad * 0.08, vw * 0.5, vh * 0.5, rad);
+    g.addColorStop(0, `rgba(248, 250, 252, ${a.toFixed(3)})`);
+    g.addColorStop(0.55, portalTransitionTintHex);
+    g.addColorStop(1, 'rgba(15, 23, 42, 0.96)');
+    ctx.globalAlpha = a;
+    ctx.fillStyle = portalTransitionTintHex;
+    ctx.fillRect(0, 0, vw, vh);
+    ctx.globalAlpha = Math.min(1, a * 0.92);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, vw, vh);
+    ctx.restore();
   }
 }

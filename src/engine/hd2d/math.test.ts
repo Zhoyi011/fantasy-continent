@@ -24,6 +24,7 @@ import {
 } from './math';
 import {
   buildChunkWaterQuadData,
+  buildChunkWaterSurfaceData,
   CHUNK_TILES,
   computeChunkFogSignature,
 } from './ThreeTextures';
@@ -101,28 +102,28 @@ test('computeShadowProjectionMetrics widens shadow frustum and lowers angle at d
   assert.ok(Math.hypot(nightSoft.effDirX, nightSoft.effDirZ) > nightSoft.effDirY);
 });
 
-test('getRenderQualityBudget enforces progressive Phase 3 post-processing across all 5 tiers', () => {
+test('getRenderQualityBudget enforces progressive post-processing across all 4 tiers', () => {
   const base = createDefaultAccountData().settings;
   const low = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'low'));
   const med = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'medium'));
-  const hm = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'high_mid'));
   const high = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'high'));
-  const ultra = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'ultra'));
+  const extreme = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'extreme'));
 
   assert.equal(low.useWebGlPost, false);
   assert.equal(med.useWebGlPost, false);
   assert.equal(low.dynamicShadows, false);
   assert.equal(med.dynamicShadows, false);
 
-  assert.equal(hm.useWebGlPost, true);
-  assert.equal(hm.dofStrength, 0);
-  assert.ok(hm.bloomStrength > 0 && hm.sunShaftStrength > 0);
-
+  assert.equal(high.useWebGlPost, true);
   assert.ok(high.dofStrength > 0 && high.softShadows);
-  assert.ok(ultra.bloomStrength > high.bloomStrength);
-  assert.ok(ultra.dofStrength > high.dofStrength);
-  assert.ok(ultra.sunShaftStrength > high.sunShaftStrength);
-  assert.ok(ultra.vignetteStrength > high.vignetteStrength);
+  assert.ok(high.bloomStrength > 0 && high.sunShaftStrength > 0);
+
+  assert.equal(extreme.useWebGlPost, true);
+  assert.ok(extreme.bloomStrength > high.bloomStrength);
+  assert.ok(extreme.dofStrength > high.dofStrength);
+  assert.ok(extreme.sunShaftStrength > high.sunShaftStrength);
+  assert.ok(extreme.vignetteStrength > high.vignetteStrength);
+  assert.ok(extreme.maxGrassTufts > high.maxGrassTufts);
 });
 
 test('computeWeatherFogParams couples weather weights and biome into FogExp2 density and sky color', () => {
@@ -230,6 +231,33 @@ test('buildChunkWaterQuadData emits geometry strictly on T_WATER tiles and merge
   assert.equal(riverData.positions[18], 11 - half);
 });
 
+test('buildChunkWaterSurfaceData stays strictly on T_WATER and computes smooth shore/shallow/deep attributes', () => {
+  const w = CHUNK_TILES;
+  const h = CHUNK_TILES;
+  const tiles = Array.from({ length: h }, () => new Uint8Array(w).fill(T_GRASS));
+  // 7x7 pond in the center so center tile corners are surrounded by water (deep)
+  for (let y = 4; y <= 10; y++) {
+    for (let x = 4; x <= 10; x++) {
+      tiles[y][x] = T_WATER;
+    }
+  }
+  const data = buildChunkWaterSurfaceData({ width: w, height: h, tiles }, 0, 0, CHUNK_TILES);
+  assert.equal(data.quadCount, 49);
+  assert.equal(data.shore.length, 49 * 4);
+
+  // Corner tile (4, 4) NW touches grass -> shore === 1.0
+  assert.equal(data.shore[0], 1.0);
+  // Center tile (7, 7) is q = 3 * 7 + 3 = 24 -> all corners are deep water (shore === 0.0)
+  const centerIdx = (3 * 7 + 3) * 4;
+  assert.equal(data.shore[centerIdx + 0], 0.0);
+  assert.equal(data.shore[centerIdx + 1], 0.0);
+  assert.equal(data.shore[centerIdx + 2], 0.0);
+  assert.equal(data.shore[centerIdx + 3], 0.0);
+  // Inner ring tile (5, 5) NW corner (gx=5, gy=5) is inside water but 2-ring touches land -> shallow shelf (~0.44)
+  const shelfIdx = (1 * 7 + 1) * 4;
+  assert.ok(Math.abs(data.shore[shelfIdx + 0] - 0.44) < 1e-5);
+});
+
 test('computeChunkFogSignature ignores fog changes in neighboring chunks and detects local chunk updates', () => {
   const w = CHUNK_TILES * 2;
   const h = CHUNK_TILES * 2;
@@ -284,11 +312,11 @@ test('clear morning lighting preserves crisp visibility, cool-vs-warm separation
   assert.ok(clearVis.fogHaze <= 0.03);
   assert.ok(clearFog.fogDensity <= 0.002);
 
-  // High & ultra presets keep restrained bloom, DOF, and sun-shaft budgets to prevent washout/blur
+  // High & extreme presets keep restrained bloom, DOF, and sun-shaft budgets to prevent washout/blur
   const base = createDefaultAccountData().settings;
   const high = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'high'));
-  const ultra = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'ultra'));
-  assert.ok(high.bloomStrength <= 0.16 && ultra.bloomStrength <= 0.24);
-  assert.ok(high.dofStrength <= 0.14 && ultra.dofStrength <= 0.28);
-  assert.ok(high.sunShaftStrength <= 0.18 && ultra.sunShaftStrength <= 0.3);
+  const extreme = getRenderQualityBudget(applyGraphicsPresetToSettings(base, 'extreme'));
+  assert.ok(high.bloomStrength <= 0.16 && extreme.bloomStrength <= 0.24);
+  assert.ok(high.dofStrength <= 0.14 && extreme.dofStrength <= 0.28);
+  assert.ok(high.sunShaftStrength <= 0.18 && extreme.sunShaftStrength <= 0.3);
 });
